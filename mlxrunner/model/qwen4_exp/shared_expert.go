@@ -89,7 +89,7 @@ var sharedExpertKernel = mlx.NewKernel(mlx.KernelSpec{
 	Name:    "qwen4_exp_shared_expert",
 	Inputs:  []string{"x", "gate", "gate_scales", "up", "up_scales", "sgate", "sgate_scales"},
 	Outputs: []string{"mid", "logit"},
-	Metal: mlx.KernelSource{Header: mxfp8DecodeMetal + nvfp4DecodeMetal, Source: `
+	Metal: mlx.KernelSource{Header: mxfp8DecodeMetal, Source: `
 constexpr uint Words = Inputs / 4;
 constexpr uint Blocks = Inputs / 32;
 constexpr uint PairGroups = Mid / (Pairs * Simdgroups);
@@ -111,13 +111,13 @@ if (GateKind != 0 && tg == PairGroups) {
         acc[r] = 0.0f;
     }
     for (uint step = 0; step < Inputs / 512; ++step) {
+        float sc = GateKind == 1 ? mxfp8_scale(srow[step * 16]) : 1.0f;
 #pragma unroll
         for (uint sub = 0; sub < 4; ++sub) {
             float4 w4;
             if (GateKind == 1) {
                 uint4 wv = *(const device uint4*)(wrow + step * 128);
-                float sc = as_type<float>(uint(srow[step * 16]) << 23) * 256.0f;
-                w4 = e4m3_word(wv[sub]) * sc;
+                w4 = e4m3_values(wv[sub]);
             } else {
                 uint2 wp = *(const device uint2*)(wrow + step * 256 + sub * 2);
                 w4 = float4(bf16_low(wp.x), bf16_high(wp.x), bf16_low(wp.y), bf16_high(wp.y));
@@ -126,7 +126,7 @@ if (GateKind != 0 && tg == PairGroups) {
             for (uint r = 0; r < Rows; ++r) {
                 uint2 xp = *(const device uint2*)(xin + size_t(r) * (Inputs / 2) + step * 256 + sub * 2);
                 float4 xv = float4(bf16_low(xp.x), bf16_high(xp.x), bf16_low(xp.y), bf16_high(xp.y));
-                acc[r] += dot(xv, w4);
+                acc[r] = fma(dot(xv, w4), sc, acc[r]);
             }
         }
     }
@@ -168,9 +168,9 @@ for (uint step = 0; step < Inputs / 512; ++step) {
 #pragma unroll
     for (uint p = 0; p < Pairs; ++p) {
         gw[p] = *(const device uint4*)(grow[p] + step * 128);
-        gsc[p] = as_type<float>(uint(gsrow[p][step * 16]) << 23) * 256.0f;
+        gsc[p] = mxfp8_scale(gsrow[p][step * 16]);
         uw[p] = *(const device uint4*)(urow[p] + step * 128);
-        usc[p] = as_type<float>(uint(usrow[p][step * 16]) << 23) * 256.0f;
+        usc[p] = mxfp8_scale(usrow[p][step * 16]);
     }
 #pragma unroll
     for (uint sub = 0; sub < 4; ++sub) {
@@ -180,8 +180,8 @@ for (uint step = 0; step < Inputs / 512; ++step) {
             float4 xv = float4(bf16_low(xp.x), bf16_high(xp.x), bf16_low(xp.y), bf16_high(xp.y));
 #pragma unroll
             for (uint p = 0; p < Pairs; ++p) {
-                gacc[r][p] += dot(xv, e4m3_word(gw[p][sub]) * gsc[p]);
-                uacc[r][p] += dot(xv, e4m3_word(uw[p][sub]) * usc[p]);
+                gacc[r][p] = fma(dot(xv, e4m3_values(gw[p][sub])), gsc[p], gacc[r][p]);
+                uacc[r][p] = fma(dot(xv, e4m3_values(uw[p][sub])), usc[p], uacc[r][p]);
             }
         }
     }

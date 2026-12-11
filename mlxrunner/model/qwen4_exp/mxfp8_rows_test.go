@@ -2,6 +2,7 @@ package qwen4_exp
 
 import (
 	"fmt"
+	"math"
 	"math/rand/v2"
 	"testing"
 
@@ -38,6 +39,86 @@ func TestMXFP8RowsMatchesQuantizedMatmul(t *testing.T) {
 						t.Fatalf("%dx%d rows %d: kernel declined a supported shape", c.outputs, c.inputs, rows)
 					}
 					requireBF16Close(t, fmt.Sprintf("rows %dx%d rows %d group %v", c.outputs, c.inputs, rows, g), got, want)
+				}
+			}
+		}
+	})
+}
+
+// Every E8M0 scale times every E4M3 code against its exact value: each
+// output repeats one pair across the inputs, and rows of 2^-120, 1 and 2^100
+// make its sums exact from the smallest scales to the largest, where only
+// the 2^-120 row's are finite. Neighboring outputs take neighboring scales,
+// so a tile's lanes fold theirs at different powers of two. The NaN code
+// decodes as 480, and scale 0, 2^-127, gives zero as it does in MLX's
+// kernels. Where a product, scaled or not, falls below float's normal range,
+// the result depends on how a kernel orders its sums, so those go unchecked.
+func TestMXFP8DecodesEveryCode(t *testing.T) {
+	mlxtest.Run(t, func(t *mlxtest.T) {
+		if !mlx.MetalIsAvailable() {
+			t.Skip("Metal unavailable")
+		}
+		const inputs, outputs = 512, 256 * 256
+		exps := []int{-120, 0, 100}
+		codes := make([]float64, 256)
+		for c := range codes {
+			v := float64(c&7) / 8
+			if e := c >> 3 & 15; e > 0 {
+				v = math.Ldexp(1+v, e-7)
+			} else {
+				v = math.Ldexp(v, -6)
+			}
+			if c&0x7f == 0x7f {
+				v = 480
+			}
+			if c&0x80 != 0 {
+				v = -v
+			}
+			codes[c] = v
+		}
+		packed := make([]uint32, outputs*inputs/4)
+		scales := make([]uint8, outputs*inputs/32)
+		for o := range outputs {
+			for i := range inputs / 4 {
+				packed[o*inputs/4+i] = uint32(o/256) * 0x01010101
+			}
+			for i := range inputs / 32 {
+				scales[o*inputs/32+i] = uint8(o % 256)
+			}
+		}
+		w := mxfp8Weight{mlx.FromValues(packed, outputs, inputs/4), mlx.FromValues(scales, outputs, inputs/32)}
+		for _, rows := range []int{3, 32} {
+			xs := make([]float32, rows*inputs)
+			for i := range xs {
+				xs[i] = float32(math.Ldexp(1, exps[i/inputs%3]))
+			}
+			x := mlx.FromValues(xs, rows, inputs).AsType(mlx.DTypeBFloat16)
+			kernels := map[string]*mlx.Array{"mma": mmaMXFP8(x, w)}
+			if rows <= 8 {
+				kernels["rows"] = mxfp8Rows(x, w.w, w.scales, 1, 2)
+			}
+			for kernel, got := range kernels {
+				if got == nil {
+					t.Fatalf("%s rows %d: kernel declined", kernel, rows)
+				}
+				got = got.AsType(mlx.DTypeFloat32)
+				mlx.Eval(got)
+				for i, g := range got.Floats() {
+					s, c, e := i%256, i%outputs/256, exps[i/outputs%3]
+					v := codes[c]
+					var want float64
+					switch {
+					case s == 0xff:
+						want = math.NaN()
+					case s == 0:
+					case v != 0 && (math.Abs(math.Ldexp(v, e)) < 0x1p-126 || math.Abs(math.Ldexp(v, s-127+e)) < 0x1p-126):
+						continue
+					default:
+						want = float64(float32(math.Ldexp(inputs*v, s-127+e)))
+					}
+					if float64(g) != want && !(math.IsNaN(float64(g)) && math.IsNaN(want)) {
+						t.Fatalf("%s rows %d: scale %#02x code %#02x activation 2^%d = %v, want %v", kernel, rows, s, c, e, g, want)
+					}
 				}
 			}
 		}

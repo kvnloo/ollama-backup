@@ -10,7 +10,19 @@ import (
 // mxfp8DecodeMetal decodes E4M3 codes through binary16: a code's sign,
 // exponent and mantissa land in a binary16 number's sign, low exponent bits
 // and top mantissa bits, at a bias 8 binades too low that also maps the
-// E4M3 subnormals onto binary16 subnormals.
+// E4M3 subnormals onto binary16 subnormals. The x256 that restores the bias
+// folds into the block scale. As in MLX's fp_qmv_mma kernel, the NaN code
+// decodes as 480: carrying it would slow every decode, and quantizing finite
+// weights never produces it.
+//
+// The row and shared expert kernels apply a block's scale after each dot of
+// its codes, as MLX's qmv does. The MMA kernel folds a block's scale into
+// its codes, which keeps their products exact while every scaled code is a
+// normal float, as for scales 2^-117 to 2^119. A lane whose scales reach
+// past that range folds them relative to a power of two that brings them
+// back in, and multiplies its sums by that power after its loop. Only scales
+// over 236 binades apart in one lane's run can't all fit. As in MLX's
+// kernels, scale 0, 2^-127, gives zero and scale 255 NaN.
 const mxfp8DecodeMetal = `
 inline half2 e4m3_pair(uint w) {
     return as_type<half2>(((w & 0x80u) << 8) | ((w & 0x7fu) << 7) | ((w & 0x8000u) << 16) | ((w & 0x7f00u) << 15));
@@ -19,6 +31,60 @@ inline half2 e4m3_pair(uint w) {
 // The four codes of a word, low byte first, 2^-8 times their values.
 inline float4 e4m3_word(uint w) {
     return float4(float2(e4m3_pair(w)), float2(e4m3_pair(w >> 16)));
+}
+
+// The four codes of a word, low byte first, at their values.
+inline float4 e4m3_values(uint w) {
+    return float4(float2(e4m3_pair(w) * 256.0h), float2(e4m3_pair(w >> 16) * 256.0h));
+}
+
+// mxfp8_scale decodes an E8M0 block scale, 2^(s - 127), as MLX does: code 0
+// is 2^-127, below float's normal range, and code 255 is NaN.
+inline float mxfp8_scale(uchar s) {
+    return as_type<float>(s == 0 ? 0x400000u : s == 0xff ? 0x7fc00000u : uint(s) << 23);
+}
+
+// mxfp8_fold sets up a lane's scales s[i * stride], i < n, for
+// mxfp8_fold_scale, which then scales a code to 2^(s - 127 - e) times its
+// value; post is 2^e, or NaN if a scale is. e is 0 when every scale is from
+// 10 to 246. Otherwise it is the e nearest 0 that keeps every code from 2^-9
+// to 448 a normal float once scaled, or where none does, the one that keeps
+// the largest finite; it stays within -9 and 8.
+inline void mxfp8_fold(const device uchar* s, uint n, uint stride, thread float& fold, thread float& post) {
+    bool wide = false;
+    for (uint i = 0; i < n; ++i) {
+        wide |= uint(s[i * stride]) - 10u > 236u;
+    }
+    fold = 256.0f;
+    post = 1.0f;
+    if (wide) {
+        uint lo = 255, hi = 0;
+        bool nan = false;
+        for (uint i = 0; i < n; ++i) {
+            uint v = s[i * stride];
+            lo = min(lo, v == 0 ? 255u : v);
+            hi = max(hi, v == 255 ? 0u : v);
+            nan = nan || v == 255;
+        }
+        int e = max(int(hi) - 246, min(0, int(lo) - 10));
+        fold = as_type<float>(uint(135 - e) << 23);
+        post = nan ? as_type<float>(0x7fc00000u) : as_type<float>(uint(127 + e) << 23);
+    }
+}
+
+// mxfp8_fold_scale is scale s for codes 2^-8 times their values, with the
+// lane's fold: a normal float for scales 1 to 254, and zero for scale 0.
+inline float mxfp8_fold_scale(uchar s, float fold) {
+    return as_type<float>(uint(s) << 23) * fold;
+}
+
+// The bf16 values in the low and high halves of a word of activations.
+inline float bf16_low(uint pair) {
+    return as_type<float>(pair << 16);
+}
+
+inline float bf16_high(uint pair) {
+    return as_type<float>(pair & 0xffff0000u);
 }
 
 `
@@ -71,9 +137,12 @@ simdgroup_float8x8 acc[RowTiles];
 for (uint t = 0; t < RowTiles; ++t) {
     acc[t] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
 }
+// The lane's sums are its outputs over post: see mxfp8_fold.
+float fold, post;
+mxfp8_fold(srow + part * PerPart, PerPart, 1, fold, post);
 for (uint b = part * PerPart; b < (part + 1) * PerPart; ++b) {
     uint2 codes = *(const device uint2*)(wrow + b * 32 + fn * 4);
-    float scale = as_type<float>(uint(srow[b]) << 23) * 256.0f;
+    float scale = mxfp8_fold_scale(srow[b], fold);
     float4 lo = e4m3_word(codes.x) * scale, hi = e4m3_word(codes.y) * scale;
     uint4 xs[RowTiles * 2];
 #pragma unroll
@@ -98,8 +167,8 @@ for (uint b = part * PerPart; b < (part + 1) * PerPart; ++b) {
 }
 #pragma unroll
 for (uint t = 0; t < RowTiles; ++t) {
-    c[2 * t] = acc[t].thread_elements()[0];
-    c[2 * t + 1] = acc[t].thread_elements()[1];
+    c[2 * t] = acc[t].thread_elements()[0] * post;
+    c[2 * t + 1] = acc[t].thread_elements()[1] * post;
 }
 if (Split > 1) {
 #pragma unroll
