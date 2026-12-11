@@ -51,6 +51,9 @@ func loadHyperConnection(linears model.LinearFactory, tensors map[string]*mlx.Ar
 		if h.BlockInject, err = requiredLinear(linears, prefix+".block_inject_weight"); err != nil {
 			return nil, err
 		}
+		if outputs := h.BlockInject.OutputDim(); outputs != cfg.HCCount {
+			return nil, fmt.Errorf("%s.block_inject_weight has %d outputs, want %d", prefix, outputs, cfg.HCCount)
+		}
 		if packed := packHyperConnectionInput(h.InputMixDown, h.BlockInject); packed != nil {
 			h.PackedInput = packed
 			h.InputMixDown = nil
@@ -134,9 +137,8 @@ func (h *hyperConnection) Prepare(residual *mlx.Array, cfg *Config) (*mlx.Array,
 }
 
 // PrepareNormed is Prepare for a residual whose stream norm is already
-// computed, as InjectNorm returns it. Where the shapes fit, the down
-// projection applies the silu and the up projection the stream mix in their
-// epilogues, two launches instead of four.
+// computed, as InjectNorm returns it. The down projection can apply
+// SiLU directly while preserving the packed inject logits.
 func (h *hyperConnection) PrepareNormed(residual, normed *mlx.Array, cfg *Config) (*mlx.Array, hyperConnectionState) {
 	dims := residual.Dims()
 	B, L := int32(dims[0]), int32(dims[1])
@@ -169,9 +171,6 @@ func (h *hyperConnection) PrepareNormed(residual, normed *mlx.Array, cfg *Config
 			down = mxfp8Project(h.InputMixDown, normed)
 		}
 		mixHidden = hyperConnectionSiLU(down, h.countFor(down.DType()))
-	}
-	if branch := hcUpMix(h.InputMixUp, mixHidden, normed, int(cfg.HCCount), int(cfg.HiddenSize), count); branch != nil {
-		return branch, state
 	}
 	mix := mxfp8Project(h.InputMixUp, mixHidden)
 	if branch := hcMix(normed, mix, int(cfg.HCCount), int(cfg.HiddenSize)); branch != nil {
