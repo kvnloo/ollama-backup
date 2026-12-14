@@ -7,9 +7,8 @@ import (
 
 // The shared expert kernel's launch geometry: a SIMD group serves Pairs
 // gate/up channel pairs, a threadgroup of Simdgroups serving eight of them.
-// Pairs stays at 2 so each lane's gate and up accumulators (gacc/uacc
-// [Rows][Pairs] in the kernel) hold 8x2 floats each, and Simdgroups at 4 so a
-// threadgroup is the 128 threads of four SIMD groups.
+// Two pairs limit each lane to 32 running sums at eight rows. Four SIMD
+// groups give 128 threads per threadgroup.
 const (
 	sharedExpertPairs      = 2
 	sharedExpertSimdgroups = 4
@@ -34,12 +33,13 @@ func mxfp8SharedExpert(x *mlx.Array, gate, up, sharedGate nn.LinearLayer) (mid, 
 		return nil, nil
 	}
 	hidden, midDim := dims[len(dims)-1], gq.Weight.Dim(0)
-	rows := x.Size() / hidden
-	if rows < 1 || rows > mxfp8RowsMaxRows || hidden%512 != 0 || midDim != uq.Weight.Dim(0) ||
-		gq.Weight.Dim(1) != hidden/4 || uq.Weight.Dim(1) != hidden/4 ||
-		gq.Scales.Dim(0) != midDim || gq.Scales.Dim(1) != hidden/32 ||
-		uq.Scales.Dim(0) != midDim || uq.Scales.Dim(1) != hidden/32 ||
+	if hidden < 1 || hidden%512 != 0 || midDim != uq.Weight.Dim(0) ||
 		midDim < sharedExpertPairs*sharedExpertSimdgroups || midDim%(sharedExpertPairs*sharedExpertSimdgroups) != 0 {
+		return nil, nil
+	}
+	rows := x.Size() / hidden
+	if rows < 1 || rows > mxfp8RowsMaxRows ||
+		!matchesMXFP8Weight(gq.Weight, gq.Scales, hidden) || !matchesMXFP8Weight(uq.Weight, uq.Scales, hidden) {
 		return nil, nil
 	}
 	// The gate folds in as an MXFP8 projection or an unquantized BF16 linear
@@ -48,11 +48,12 @@ func mxfp8SharedExpert(x *mlx.Array, gate, up, sharedGate nn.LinearLayer) (mid, 
 	// reads it.
 	gateKind := 0
 	gw, gs := gq.Weight, gq.Scales
-	if sq := mxfp8Linear(sharedGate); sq != nil && sq.Weight.Dim(0) == 1 &&
-		sq.Weight.Dim(1) == hidden/4 && sq.Scales.Dim(0) == 1 && sq.Scales.Dim(1) == hidden/32 {
-		gw, gs, gateKind = sq.Weight, sq.Scales, 1
-	} else if s := rowsSlot(sharedGate, 0, 0); s != nil && s.Scales == nil && s.Weight.Dim(0) == 1 && s.Weight.Dim(1) == hidden {
-		gw, gateKind = s.Weight, 2
+	if s := rowsSlot(sharedGate, 0, 0); s != nil && s.Weight.Dim(0) == 1 {
+		if s.Scales == nil && s.Weight.Dim(1) == hidden {
+			gw, gateKind = s.Weight, 2
+		} else if matchesMXFP8Weight(s.Weight, s.Scales, hidden) {
+			gw, gs, gateKind = s.Weight, s.Scales, 1
+		}
 	}
 	out, ok := sharedExpertKernel.ApplyMetal(mlx.KernelLaunch{
 		Inputs: []*mlx.Array{x.Reshape(rows, hidden), gq.Weight, gq.Scales, uq.Weight, uq.Scales, gw, gs},
@@ -89,50 +90,26 @@ var sharedExpertKernel = mlx.NewKernel(mlx.KernelSpec{
 	Name:    "qwen4_exp_shared_expert",
 	Inputs:  []string{"x", "gate", "gate_scales", "up", "up_scales", "sgate", "sgate_scales"},
 	Outputs: []string{"mid", "logit"},
-	Metal: mlx.KernelSource{Header: mxfp8DecodeMetal, Source: `
+	Metal: mlx.KernelSource{Header: mxfp8RowsCore, Source: `
 constexpr uint Words = Inputs / 4;
 constexpr uint Blocks = Inputs / 32;
 constexpr uint PairGroups = Mid / (Pairs * Simdgroups);
 uint lane = thread_index_in_simdgroup;
 uint sg = simdgroup_index_in_threadgroup;
 uint tg = threadgroup_position_in_grid.x;
-const device uint* xin = (const device uint*)x + lane * 8;
+const device uint* xin = (const device uint*)x;
 if (GateKind != 0 && tg == PairGroups) {
     // The shared expert gate's single output: one SIMD group streams its row,
     // GateKind 1 reading MXFP8 codes with block scales, 2 reading BF16.
     if (sg != 0) {
         return;
     }
-    const device uint* wrow = (const device uint*)sgate + lane * (GateKind == 1 ? 4 : 8);
-    const device uchar* srow = sgate_scales + lane / 2;
-    float acc[Rows];
+    projection_row gateRow[1] = {{(const device uint*)sgate, GateKind == 1 ? sgate_scales : nullptr}};
+    float acc[Rows][1] = {};
+    project_rows<Rows, Inputs, 1, GateKind == 2>(xin, lane, gateRow, acc);
 #pragma unroll
     for (uint r = 0; r < Rows; ++r) {
-        acc[r] = 0.0f;
-    }
-    for (uint step = 0; step < Inputs / 512; ++step) {
-        float sc = GateKind == 1 ? mxfp8_scale(srow[step * 16]) : 1.0f;
-#pragma unroll
-        for (uint sub = 0; sub < 4; ++sub) {
-            float4 w4;
-            if (GateKind == 1) {
-                uint4 wv = *(const device uint4*)(wrow + step * 128);
-                w4 = e4m3_values(wv[sub]);
-            } else {
-                uint2 wp = *(const device uint2*)(wrow + step * 256 + sub * 2);
-                w4 = float4(bf16_low(wp.x), bf16_high(wp.x), bf16_low(wp.y), bf16_high(wp.y));
-            }
-#pragma unroll
-            for (uint r = 0; r < Rows; ++r) {
-                uint2 xp = *(const device uint2*)(xin + size_t(r) * (Inputs / 2) + step * 256 + sub * 2);
-                float4 xv = float4(bf16_low(xp.x), bf16_high(xp.x), bf16_low(xp.y), bf16_high(xp.y));
-                acc[r] = fma(dot(xv, w4), sc, acc[r]);
-            }
-        }
-    }
-#pragma unroll
-    for (uint r = 0; r < Rows; ++r) {
-        float v = simd_sum(acc[r]);
+        float v = simd_sum(acc[r][0]);
         if (lane == 0) {
             logit[r] = T(v);
         }
@@ -140,58 +117,21 @@ if (GateKind != 0 && tg == PairGroups) {
     return;
 }
 uint first = (tg * Simdgroups + sg) * Pairs;
-const device uint* grow[Pairs];
-const device uchar* gsrow[Pairs];
-const device uint* urow[Pairs];
-const device uchar* usrow[Pairs];
+projection_row weights[2 * Pairs];
 #pragma unroll
 for (uint p = 0; p < Pairs; ++p) {
-    uint n = min(first + p, uint(Mid - 1));
-    grow[p] = gate + size_t(n) * Words + lane * 4;
-    gsrow[p] = gate_scales + size_t(n) * Blocks + lane / 2;
-    urow[p] = up + size_t(n) * Words + lane * 4;
-    usrow[p] = up_scales + size_t(n) * Blocks + lane / 2;
+    size_t n = first + p;
+    weights[2 * p] = {gate + n * Words, gate_scales + n * Blocks};
+    weights[2 * p + 1] = {up + n * Words, up_scales + n * Blocks};
 }
-float gacc[Rows][Pairs];
-float uacc[Rows][Pairs];
+float acc[Rows][2 * Pairs] = {};
+project_rows<Rows, Inputs, 2 * Pairs>(xin, lane, weights, acc);
 #pragma unroll
 for (uint r = 0; r < Rows; ++r) {
 #pragma unroll
     for (uint p = 0; p < Pairs; ++p) {
-        gacc[r][p] = 0.0f;
-        uacc[r][p] = 0.0f;
-    }
-}
-for (uint step = 0; step < Inputs / 512; ++step) {
-    uint4 gw[Pairs], uw[Pairs];
-    float gsc[Pairs], usc[Pairs];
-#pragma unroll
-    for (uint p = 0; p < Pairs; ++p) {
-        gw[p] = *(const device uint4*)(grow[p] + step * 128);
-        gsc[p] = mxfp8_scale(gsrow[p][step * 16]);
-        uw[p] = *(const device uint4*)(urow[p] + step * 128);
-        usc[p] = mxfp8_scale(usrow[p][step * 16]);
-    }
-#pragma unroll
-    for (uint sub = 0; sub < 4; ++sub) {
-#pragma unroll
-        for (uint r = 0; r < Rows; ++r) {
-            uint2 xp = *(const device uint2*)(xin + size_t(r) * (Inputs / 2) + step * 256 + sub * 2);
-            float4 xv = float4(bf16_low(xp.x), bf16_high(xp.x), bf16_low(xp.y), bf16_high(xp.y));
-#pragma unroll
-            for (uint p = 0; p < Pairs; ++p) {
-                gacc[r][p] = fma(dot(xv, e4m3_values(gw[p][sub])), gsc[p], gacc[r][p]);
-                uacc[r][p] = fma(dot(xv, e4m3_values(uw[p][sub])), usc[p], uacc[r][p]);
-            }
-        }
-    }
-}
-#pragma unroll
-for (uint r = 0; r < Rows; ++r) {
-#pragma unroll
-    for (uint p = 0; p < Pairs; ++p) {
-        float g = simd_sum(gacc[r][p]);
-        float u = simd_sum(uacc[r][p]);
+        float g = simd_sum(acc[r][2 * p]);
+        float u = simd_sum(acc[r][2 * p + 1]);
         if (lane == 0 && first + p < Mid) {
             // MLX's BF16 elementwise ops round every operation: the
             // projections, the Sigmoid's exp, add, divide and subtract, SiLU's

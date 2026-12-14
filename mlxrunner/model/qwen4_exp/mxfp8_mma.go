@@ -10,27 +10,12 @@ import (
 // mxfp8DecodeMetal decodes E4M3 codes through binary16: a code's sign,
 // exponent and mantissa land in a binary16 number's sign, low exponent bits
 // and top mantissa bits, at a bias 8 binades too low that also maps the
-// E4M3 subnormals onto binary16 subnormals. The x256 that restores the bias
-// folds into the block scale. As in MLX's fp_qmv_mma kernel, the NaN code
-// decodes as 480: carrying it would slow every decode, and quantizing finite
-// weights never produces it.
-//
-// The row and shared expert kernels apply a block's scale after each dot of
-// its codes, as MLX's qmv does. The MMA kernel folds a block's scale into
-// its codes, which keeps their products exact while every scaled code is a
-// normal float, as for scales 2^-117 to 2^119. A lane whose scales reach
-// past that range folds them relative to a power of two that brings them
-// back in, and multiplies its sums by that power after its loop. Only scales
-// over 236 binades apart in one lane's run can't all fit. As in MLX's
-// kernels, scale 0, 2^-127, gives zero and scale 255 NaN.
+// E4M3 subnormals onto binary16 subnormals. Multiplication by 256 restores
+// the bias before the dot product. As in MLX's fp_qmv_mma kernel, the NaN
+// code decodes as 480. Quantizing finite weights never produces it.
 const mxfp8DecodeMetal = `
 inline half2 e4m3_pair(uint w) {
     return as_type<half2>(((w & 0x80u) << 8) | ((w & 0x7fu) << 7) | ((w & 0x8000u) << 16) | ((w & 0x7f00u) << 15));
-}
-
-// The four codes of a word, low byte first, 2^-8 times their values.
-inline float4 e4m3_word(uint w) {
-    return float4(float2(e4m3_pair(w)), float2(e4m3_pair(w >> 16)));
 }
 
 // The four codes of a word, low byte first, at their values.
@@ -42,40 +27,6 @@ inline float4 e4m3_values(uint w) {
 // is 2^-127, below float's normal range, and code 255 is NaN.
 inline float mxfp8_scale(uchar s) {
     return as_type<float>(s == 0 ? 0x400000u : s == 0xff ? 0x7fc00000u : uint(s) << 23);
-}
-
-// mxfp8_fold sets up a lane's scales s[i * stride], i < n, for
-// mxfp8_fold_scale, which then scales a code to 2^(s - 127 - e) times its
-// value; post is 2^e, or NaN if a scale is. e is 0 when every scale is from
-// 10 to 246. Otherwise it is the e nearest 0 that keeps every code from 2^-9
-// to 448 a normal float once scaled, or where none does, the one that keeps
-// the largest finite; it stays within -9 and 8.
-inline void mxfp8_fold(const device uchar* s, uint n, uint stride, thread float& fold, thread float& post) {
-    bool wide = false;
-    for (uint i = 0; i < n; ++i) {
-        wide |= uint(s[i * stride]) - 10u > 236u;
-    }
-    fold = 256.0f;
-    post = 1.0f;
-    if (wide) {
-        uint lo = 255, hi = 0;
-        bool nan = false;
-        for (uint i = 0; i < n; ++i) {
-            uint v = s[i * stride];
-            lo = min(lo, v == 0 ? 255u : v);
-            hi = max(hi, v == 255 ? 0u : v);
-            nan = nan || v == 255;
-        }
-        int e = max(int(hi) - 246, min(0, int(lo) - 10));
-        fold = as_type<float>(uint(135 - e) << 23);
-        post = nan ? as_type<float>(0x7fc00000u) : as_type<float>(uint(127 + e) << 23);
-    }
-}
-
-// mxfp8_fold_scale is scale s for codes 2^-8 times their values, with the
-// lane's fold: a normal float for scales 1 to 254, and zero for scale 0.
-inline float mxfp8_fold_scale(uchar s, float fold) {
-    return as_type<float>(uint(s) << 23) * fold;
 }
 
 // The bf16 values in the low and high halves of a word of activations.
@@ -102,12 +53,14 @@ const mxfp8MMACore = mxfp8DecodeMetal + `
 // x row for every SIMD group of the threadgroup. Only the row tile count is a
 // template argument, so a row count's first launch reuses its tile count's
 // pipeline instead of compiling one.
-template <typename T, uint RowTiles, uint Inputs, uint Outputs, uint Split>
+// MLX binds fewer than eight scales in constant memory. Deduce the pointer
+// type so both address spaces use the same block reduction.
+template <typename T, uint RowTiles, uint Inputs, uint Outputs, uint Split, typename Scales>
 inline void mxfp8_mma_tile(
     const device T* x,
     uint rows,
     const device uint* weight,
-    const device uchar* scales,
+    Scales scales,
     uint tile,
     uint sg,
     uint lane,
@@ -124,7 +77,7 @@ fm = (quad & 4) + (lane / 2) % 4;
 fn = (quad & 2) * 2 + (lane % 2) * 2;
 uint n = min(tile * 8 + fm, uint(Outputs - 1));
 const device uchar* wrow = (const device uchar*)weight + size_t(n) * Inputs;
-const device uchar* srow = scales + size_t(n) * Blocks;
+Scales srow = scales + size_t(n) * Blocks;
 const device uchar* xrow[RowTiles * 2];
 #pragma unroll
 for (uint t = 0; t < RowTiles; ++t) {
@@ -132,18 +85,21 @@ for (uint t = 0; t < RowTiles; ++t) {
     xrow[2 * t + 1] = (const device uchar*)x + size_t(min(t * 8 + fn + 1, rows - 1)) * Inputs * 2 + (fm / 2) * 16;
 }
 bool odd = fm % 2 == 1;
-simdgroup_float8x8 acc[RowTiles];
 #pragma unroll
-for (uint t = 0; t < RowTiles; ++t) {
-    acc[t] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+for (uint i = 0; i < RowTiles * 2; ++i) {
+    c[i] = 0.0f;
 }
-// The lane's sums are its outputs over post: see mxfp8_fold.
-float fold, post;
-mxfp8_fold(srow + part * PerPart, PerPart, 1, fold, post);
+// Finish each 32-input dot before scaling. Folding the scale into the
+// codes can flush a small code even when its product is representable.
 for (uint b = part * PerPart; b < (part + 1) * PerPart; ++b) {
     uint2 codes = *(const device uint2*)(wrow + b * 32 + fn * 4);
-    float scale = mxfp8_fold_scale(srow[b], fold);
-    float4 lo = e4m3_word(codes.x) * scale, hi = e4m3_word(codes.y) * scale;
+    float scale = mxfp8_scale(srow[b]);
+    float4 lo = e4m3_values(codes.x), hi = e4m3_values(codes.y);
+    simdgroup_float8x8 acc[RowTiles];
+#pragma unroll
+    for (uint t = 0; t < RowTiles; ++t) {
+        acc[t] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    }
     uint4 xs[RowTiles * 2];
 #pragma unroll
     for (uint i = 0; i < RowTiles * 2; ++i) {
@@ -159,16 +115,16 @@ for (uint b = part * PerPart; b < (part + 1) * PerPart; ++b) {
         for (uint t = 0; t < RowTiles; ++t) {
             uint p0 = xs[2 * t][step], p1 = xs[2 * t + 1][step];
             simdgroup_float8x8 bm;
-            bm.thread_elements()[0] = as_type<float>(odd ? (p0 & 0xffff0000u) : (p0 << 16));
-            bm.thread_elements()[1] = as_type<float>(odd ? (p1 & 0xffff0000u) : (p1 << 16));
+            bm.thread_elements()[0] = odd ? bf16_high(p0) : bf16_low(p0);
+            bm.thread_elements()[1] = odd ? bf16_high(p1) : bf16_low(p1);
             simdgroup_multiply_accumulate(acc[t], a, bm, acc[t]);
         }
     }
-}
 #pragma unroll
-for (uint t = 0; t < RowTiles; ++t) {
-    c[2 * t] = acc[t].thread_elements()[0] * post;
-    c[2 * t + 1] = acc[t].thread_elements()[1] * post;
+    for (uint t = 0; t < RowTiles; ++t) {
+        c[2 * t] = fma(acc[t].thread_elements()[0], scale, c[2 * t]);
+        c[2 * t + 1] = fma(acc[t].thread_elements()[1], scale, c[2 * t + 1]);
+    }
 }
 if (Split > 1) {
 #pragma unroll
@@ -188,20 +144,30 @@ if (Split > 1) {
 }
 `
 
+// matchesMXFP8Weight checks the packed words and the scale for each 32 codes.
+// Fused kernels read the same layout as the standalone projections.
+func matchesMXFP8Weight(weight, scales *mlx.Array, inputs int) bool {
+	return inputs > 0 && inputs%32 == 0 &&
+		weight.NumDims() == 2 && weight.DType() == mlx.DTypeUint32 && weight.Dim(0) > 0 && weight.Dim(1) == inputs/4 &&
+		scales != nil && scales.NumDims() == 2 && scales.DType() == mlx.DTypeUint8 &&
+		scales.Dim(0) == weight.Dim(0) && scales.Dim(1) == inputs/32
+}
+
 // mxfp8ProjectionShape checks the contract every MXFP8 projection kernel
 // shares — BF16 x whose leading dimensions flatten to rows, against an MXFP8
 // weight [outputs, inputs/4] with [outputs, inputs/32] E8M0 block scales —
 // with the row cap and inputs multiple each entry adds. It returns the flat
 // row count, or 0 when the launch must decline.
 func mxfp8ProjectionShape(x, weight, scales *mlx.Array, maxRows, inputMultiple int) int {
-	if !mlx.MetalIsAvailable() || x.NumDims() != 2 && x.NumDims() != 3 || x.DType() != mlx.DTypeBFloat16 ||
-		weight.NumDims() != 2 || weight.DType() != mlx.DTypeUint32 || scales.NumDims() != 2 || scales.DType() != mlx.DTypeUint8 {
+	if !mlx.MetalIsAvailable() || x.NumDims() != 2 && x.NumDims() != 3 || x.DType() != mlx.DTypeBFloat16 {
 		return 0
 	}
-	inputs, outputs := x.Dim(x.NumDims()-1), weight.Dim(0)
+	inputs := x.Dim(-1)
+	if inputs%inputMultiple != 0 || !matchesMXFP8Weight(weight, scales, inputs) {
+		return 0
+	}
 	rows := x.Size() / inputs
-	if rows < 1 || rows > maxRows || inputs%inputMultiple != 0 || weight.Dim(1) != inputs/4 ||
-		scales.Dim(0) != outputs || scales.Dim(1) != inputs/32 {
+	if rows > maxRows {
 		return 0
 	}
 	return rows
@@ -285,10 +251,13 @@ if (sg % Split == 0 && col < Outputs) {
 // or two nils when the kernel cannot take the inputs.
 func mxfp8MMASiLU(x, weight, scales *mlx.Array, split, tilesPerGroup int, count float32, siluWidth int) (raw, silu *mlx.Array) {
 	rows := mxfp8ProjectionShape(x, weight, scales, 32, 32)
+	if rows == 0 {
+		return nil, nil
+	}
 	inputs, outputs := x.Dim(x.NumDims()-1), weight.Dim(0)
 	blocks := inputs / 32
 	simdgroups := split * tilesPerGroup
-	if rows == 0 || split < 1 || blocks%split != 0 || simdgroups > mxfp8MMAMaxSimdgroups || siluWidth < 0 || siluWidth > outputs {
+	if split < 1 || blocks%split != 0 || simdgroups > mxfp8MMAMaxSimdgroups || siluWidth < 0 || siluWidth > outputs {
 		return nil, nil
 	}
 	tiles := (outputs + 7) / 8
@@ -362,15 +331,15 @@ for (uint t = 0; t < RowTiles; ++t) {
 func mxfp8Linear(l nn.LinearLayer) *nn.QuantizedLinear {
 	q, ok := l.(*nn.QuantizedLinear)
 	if !ok || q.Mode != "mxfp8" || q.Bits != 8 || q.GroupSize != 32 || q.Bias != nil || q.QBiases != nil || q.GlobalScale != nil ||
-		q.Weight.NumDims() != 2 {
+		q.Weight.NumDims() != 2 || q.Scales == nil {
 		return nil
 	}
 	return q
 }
 
-// mxfp8MMAMaxSimdgroups bounds an MMA threadgroup at 512 threads: older GPUs
-// cap these pipelines below 1024 (896 on M1).
-const mxfp8MMAMaxSimdgroups = 16
+// Keep MMA threadgroups to 512 threads. Older GPUs can cap these pipelines
+// below the full 1024 threads.
+const mxfp8MMAMaxSimdgroups = 512 / 32
 
 // mxfp8MMASplit picks an MMA launch's split-K and tiles per threadgroup: more
 // SIMD groups per tile shorten the contraction, until the tiles thin out.
@@ -400,25 +369,20 @@ func rowsSlot(l nn.LinearLayer, out, column int) *mxfp8RowsSlot {
 // with fewer than 1024 inputs or outputs.
 func mxfp8Project(l nn.LinearLayer, x *mlx.Array) *mlx.Array {
 	q := mxfp8Linear(l)
-	if q == nil || x.DType() != mlx.DTypeBFloat16 {
+	if q == nil || x.DType() != mlx.DTypeBFloat16 || x.NumDims() < 2 || x.NumDims() > 3 {
 		return l.Forward(x)
 	}
-	dims := x.Dims()
-	inputs, outputs := dims[len(dims)-1], q.Weight.Dim(0)
-	rows := x.Size() / inputs
+	inputs, outputs := x.Dim(-1), q.Weight.Dim(0)
 	if inputs >= 1024 && outputs >= 1024 {
 		// MLX's vector kernel serves each row separately below 6 rows; the row
 		// kernel streams the weight once for all of them. The kernels read
 		// every dimension but the last as one flat row range and return x's
 		// shape, so no reshape brackets the launch.
-		if rows >= 2 && rows <= 5 {
+		if rows := x.Size() / inputs; rows >= 2 && rows <= 5 {
 			if out := mxfp8Rows(x, q.Weight, q.Scales, mxfp8RowsChannels, mxfp8RowsSimdgroups); out != nil {
 				return out
 			}
 		}
-		return l.Forward(x)
-	}
-	if rows > 32 {
 		return l.Forward(x)
 	}
 	tiles, blocks := (outputs+7)/8, inputs/32
@@ -437,13 +401,11 @@ func mxfp8Project(l nn.LinearLayer, x *mlx.Array) *mlx.Array {
 // nils when the shapes call for another kernel and the caller keeps the graph.
 func mxfp8ProjectSiLU(l nn.LinearLayer, x *mlx.Array, count float32, siluWidth int) (raw, silu *mlx.Array) {
 	q := mxfp8Linear(l)
-	if q == nil || x.DType() != mlx.DTypeBFloat16 {
+	if q == nil || x.NumDims() < 2 || x.NumDims() > 3 {
 		return nil, nil
 	}
-	dims := x.Dims()
-	inputs, outputs := dims[len(dims)-1], q.Weight.Dim(0)
-	rows := x.Size() / inputs
-	if (inputs >= 1024 && outputs >= 1024) || rows > 32 || siluWidth < 0 || siluWidth > outputs {
+	inputs, outputs := x.Dim(-1), q.Weight.Dim(0)
+	if inputs >= 1024 && outputs >= 1024 {
 		return nil, nil
 	}
 	tiles, blocks := (outputs+7)/8, inputs/32

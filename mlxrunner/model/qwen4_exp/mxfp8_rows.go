@@ -26,9 +26,9 @@ const (
 // mxfp8Rows multiplies x [rows, inputs] in BF16, rows at most
 // mxfp8RowsMaxRows and inputs a multiple of 512, by an MXFP8 weight
 // [outputs, inputs/4] with E8M0 block scales, reading each weight byte once
-// for all rows: a SIMD group serves channels outputs for every row, lane l
-// covering inputs [16 l, 16 l + 16) of each 512-wide step. It returns [rows,
-// outputs] in BF16, or nil when the kernel cannot take the inputs.
+// for all rows: a SIMD group serves channels outputs for every row, each lane
+// accumulating whole 32-input scale blocks. It returns [rows, outputs] in
+// BF16, or nil when the kernel cannot take the inputs.
 func mxfp8Rows(x, weight, scales *mlx.Array, channels, simdgroups int) *mlx.Array {
 	rows := mxfp8ProjectionShape(x, weight, scales, mxfp8RowsMaxRows, 512)
 	if rows == 0 {
@@ -60,58 +60,87 @@ func mxfp8Rows(x, weight, scales *mlx.Array, channels, simdgroups int) *mlx.Arra
 	return out[0]
 }
 
-var mxfp8RowsKernel = mlx.NewKernel(mlx.KernelSpec{
-	Name:    "qwen4_exp_mxfp8_rows",
-	Inputs:  []string{"x", "weight", "scales"},
-	Outputs: []string{"out"},
-	Metal: mlx.KernelSource{Header: mxfp8DecodeMetal, Source: `
-constexpr uint Words = Inputs / 4;
-constexpr uint Blocks = Inputs / 32;
-uint lane = thread_index_in_simdgroup;
-uint first = (threadgroup_position_in_grid.x * Simdgroups + simdgroup_index_in_threadgroup) * Channels;
-const device uint* wrow[Channels];
-const device uchar* srow[Channels];
-#pragma unroll
-for (uint c = 0; c < Channels; ++c) {
-    uint n = min(first + c, uint(Outputs - 1));
-    wrow[c] = weight + size_t(n) * Words + lane * 4;
-    srow[c] = scales + size_t(n) * Blocks + lane / 2;
+// mxfp8RowsCore projects the same rows of x against each channel's weight.
+// One lane owns all eight dots of a scale block. Scaling a partial dot can
+// overflow before the remaining terms cancel it. A 512-input tail uses
+// only the first 16 lanes, but all lanes participate in the final reduction.
+// Load 16 codes at a time. Only mixed projections need the BF16 path, so
+// specialize it out of the inner loop when every channel is MXFP8.
+const mxfp8RowsCore = mxfp8DecodeMetal + `
+struct projection_row {
+    const device uint* weight;
+    const device uchar* scales; // null for unquantized BF16
+};
+
+inline float4 bf16_values(const device uint* p) {
+    uint2 v = *(const device uint2*)p;
+    return float4(bf16_low(v.x), bf16_high(v.x), bf16_low(v.y), bf16_high(v.y));
 }
-const device uint* xin = (const device uint*)x + lane * 8;
-float acc[Rows][Channels];
+
+template <uint Rows, uint Inputs, uint Channels, bool Mixed = false>
+inline void project_rows(const device uint* x, uint lane,
+                         thread const projection_row (&weights)[Channels],
+                         thread float (&acc)[Rows][Channels]) {
+    for (uint b = lane; b < Inputs / 32; b += 32) {
+        float block[Rows][Channels] = {};
 #pragma unroll
-for (uint r = 0; r < Rows; ++r) {
-#pragma unroll
-    for (uint c = 0; c < Channels; ++c) {
-        acc[r][c] = 0.0f;
-    }
-}
-for (uint step = 0; step < Inputs / 512; ++step) {
-    uint4 wv[Channels];
-    float sc[Channels];
-#pragma unroll
-    for (uint c = 0; c < Channels; ++c) {
-        wv[c] = *(const device uint4*)(wrow[c] + step * 128);
-        sc[c] = mxfp8_scale(srow[c][step * 16]);
-    }
-#pragma unroll
-    for (uint sub = 0; sub < 4; ++sub) {
-        float4 w4[Channels];
-#pragma unroll
-        for (uint c = 0; c < Channels; ++c) {
-            w4[c] = e4m3_values(wv[c][sub]);
-        }
-#pragma unroll
-        for (uint r = 0; r < Rows; ++r) {
-            uint2 xp = *(const device uint2*)(xin + size_t(r) * (Inputs / 2) + step * 256 + sub * 2);
-            float4 xv = float4(bf16_low(xp.x), bf16_high(xp.x), bf16_low(xp.y), bf16_high(xp.y));
+        for (uint halfBlock = 0; halfBlock < 2; ++halfBlock) {
+            uint offset = b * 8 + halfBlock * 4;
+            uint4 codes[Channels];
 #pragma unroll
             for (uint c = 0; c < Channels; ++c) {
-                acc[r][c] = fma(dot(xv, w4[c]), sc[c], acc[r][c]);
+                if (!Mixed || weights[c].scales) {
+                    codes[c] = *(const device uint4*)(weights[c].weight + offset);
+                }
+            }
+#pragma unroll
+            for (uint sub = 0; sub < 4; ++sub) {
+                float4 w[Channels];
+#pragma unroll
+                for (uint c = 0; c < Channels; ++c) {
+                    w[c] = (!Mixed || weights[c].scales)
+                        ? e4m3_values(codes[c][sub])
+                        : bf16_values(weights[c].weight + (offset + sub) * 2);
+                }
+#pragma unroll
+                for (uint r = 0; r < Rows; ++r) {
+                    float4 xv = bf16_values(x + size_t(r) * (Inputs / 2) + (offset + sub) * 2);
+#pragma unroll
+                    for (uint c = 0; c < Channels; ++c) {
+                        block[r][c] += dot(xv, w[c]);
+                    }
+                }
+            }
+        }
+#pragma unroll
+        for (uint c = 0; c < Channels; ++c) {
+            float scale = (!Mixed || weights[c].scales) ? mxfp8_scale(weights[c].scales[b]) : 1.0f;
+#pragma unroll
+            for (uint r = 0; r < Rows; ++r) {
+                acc[r][c] = fma(block[r][c], scale, acc[r][c]);
             }
         }
     }
 }
+`
+
+var mxfp8RowsKernel = mlx.NewKernel(mlx.KernelSpec{
+	Name:    "qwen4_exp_mxfp8_rows",
+	Inputs:  []string{"x", "weight", "scales"},
+	Outputs: []string{"out"},
+	Metal: mlx.KernelSource{Header: mxfp8RowsCore, Source: `
+constexpr uint Words = Inputs / 4;
+constexpr uint Blocks = Inputs / 32;
+uint lane = thread_index_in_simdgroup;
+uint first = (threadgroup_position_in_grid.x * Simdgroups + simdgroup_index_in_threadgroup) * Channels;
+projection_row weights[Channels];
+#pragma unroll
+for (uint c = 0; c < Channels; ++c) {
+    uint n = min(first + c, uint(Outputs - 1));
+    weights[c] = {weight + size_t(n) * Words, scales + size_t(n) * Blocks};
+}
+float acc[Rows][Channels] = {};
+project_rows<Rows, Inputs, Channels>((const device uint*)x, lane, weights, acc);
 #pragma unroll
 for (uint r = 0; r < Rows; ++r) {
 #pragma unroll
@@ -154,12 +183,11 @@ var (
 // mxfp8RowsMaxRows and inputs a multiple of 512, by up to four weights
 // sharing inputs, MXFP8 or unquantized BF16, in one launch that reads every
 // weight byte once for all rows: the grid spans the weights' concatenated
-// output channels, a SIMD group serving channels of them, lane l covering
-// inputs [16 l, 16 l + 16) of each 512-wide step, and every channel finding
-// its weight, scales and output position through the per-slot table. Slots
-// must tile their output buffers, with buffer indices starting at 0 without
-// gaps. It returns one array [rows, buffer width] per distinct output buffer,
-// in index order, or nil when the kernel cannot take the inputs.
+// output channels. Each channel finds its weight, scales and output position
+// through the slot table. Slots must tile their output buffers, with buffer
+// indices starting at 0 without gaps. It returns one array [rows, buffer
+// width] per distinct output buffer in index order, or nil when the kernel
+// cannot take the inputs.
 func mxfp8MultiRows(x *mlx.Array, slots []mxfp8RowsSlot, channels, simdgroups int) []*mlx.Array {
 	if !mlx.MetalIsAvailable() || x.NumDims() != 2 || x.DType() != mlx.DTypeBFloat16 ||
 		len(slots) < 1 || len(slots) > 4 || channels < 1 || simdgroups < 1 || simdgroups > 32 {
@@ -180,8 +208,7 @@ func mxfp8MultiRows(x *mlx.Array, slots []mxfp8RowsSlot, channels, simdgroups in
 		}
 		switch s.Weight.DType() {
 		case mlx.DTypeUint32: // MXFP8 codes.
-			if s.Scales.NumDims() != 2 || s.Scales.DType() != mlx.DTypeUint8 ||
-				s.Weight.Dim(1) != inputs/4 || s.Scales.Dim(0) != s.Weight.Dim(0) || s.Scales.Dim(1) != inputs/32 {
+			if !matchesMXFP8Weight(s.Weight, s.Scales, inputs) {
 				return nil
 			}
 		case mlx.DTypeBFloat16: // Unquantized weights.
@@ -274,8 +301,11 @@ func mxfp8MultiRows(x *mlx.Array, slots []mxfp8RowsSlot, channels, simdgroups in
 // project per weight. Above one row MLX's own BF16 kernels serve the BF16
 // projections faster.
 func projectMulti(x *mlx.Array, slots [4]*mxfp8RowsSlot) []*mlx.Array {
+	if x.NumDims() == 0 || x.Size() != x.Dim(-1) {
+		return nil
+	}
 	for _, s := range slots {
-		if s == nil || x.Size() != x.Dim(x.NumDims()-1) {
+		if s == nil {
 			return nil
 		}
 	}
@@ -289,7 +319,7 @@ func projectMulti(x *mlx.Array, slots [4]*mxfp8RowsSlot) []*mlx.Array {
 // the inputs.
 func mxfp8MultiProject(x *mlx.Array, slots []mxfp8RowsSlot) []*mlx.Array {
 	dims := x.Dims()
-	if len(dims) < 1 || len(dims) > 3 || x.DType() != mlx.DTypeBFloat16 {
+	if len(dims) < 1 || len(dims) > 3 || dims[len(dims)-1] < 1 || x.DType() != mlx.DTypeBFloat16 {
 		return nil
 	}
 	inputs := dims[len(dims)-1]
@@ -308,7 +338,7 @@ var mxfp8RowsMultiKernel = mlx.NewKernel(mlx.KernelSpec{
 	Name:    "qwen4_exp_mxfp8_rows_multi",
 	Inputs:  []string{"x", "w0", "s0", "w1", "s1", "w2", "s2", "w3", "s3"},
 	Outputs: []string{"out0", "out1", "out2", "out3"},
-	Metal: mlx.KernelSource{Header: mxfp8DecodeMetal, Source: `
+	Metal: mlx.KernelSource{Header: mxfp8RowsCore, Source: `
 constexpr uint Words = Inputs / 4;
 constexpr uint Blocks = Inputs / 32;
 // Slot i covers the concatenated channels [Base_i, Base_i + Out_i), writing
@@ -324,9 +354,7 @@ constexpr uint Width2 = (Buf0 == 2 ? Out0 : 0) + (Buf1 == 2 ? Out1 : 0) + (Buf2 
 constexpr uint Width3 = (Buf0 == 3 ? Out0 : 0) + (Buf1 == 3 ? Out1 : 0) + (Buf2 == 3 ? Out2 : 0) + (Buf3 == 3 ? Out3 : 0);
 uint lane = thread_index_in_simdgroup;
 uint first = (threadgroup_position_in_grid.x * Simdgroups + simdgroup_index_in_threadgroup) * Channels;
-const device uint* wrow[Channels];
-const device uchar* srow[Channels];
-uint wkind[Channels];
+projection_row weights[Channels];
 device T* orow[Channels];
 uint ocol[Channels];
 uint ostride[Channels];
@@ -368,9 +396,8 @@ for (uint c = 0; c < Channels; ++c) {
         kind = Kind3;
     }
     // MXFP8 rows pack four inputs per word; BF16 rows two.
-    wrow[c] = wbase + size_t(row) * (kind == 0 ? Words : Inputs / 2) + lane * (kind == 0 ? 4 : 8);
-    srow[c] = sbase + size_t(row) * Blocks + lane / 2;
-    wkind[c] = kind;
+    weights[c].weight = wbase + size_t(row) * (kind == 0 ? Words : Inputs / 2);
+    weights[c].scales = kind == 0 ? sbase + size_t(row) * Blocks : nullptr;
     uint obuf = wi == 0 ? Buf0 : wi == 1 ? Buf1 : wi == 2 ? Buf2 : Buf3;
     uint col = wi == 0 ? Col0 : wi == 1 ? Col1 : wi == 2 ? Col2 : Col3;
     if (obuf == 0) {
@@ -388,50 +415,8 @@ for (uint c = 0; c < Channels; ++c) {
     }
     ocol[c] = col + row;
 }
-const device uint* xin = (const device uint*)x + lane * 8;
-float acc[Rows][Channels];
-#pragma unroll
-for (uint r = 0; r < Rows; ++r) {
-#pragma unroll
-    for (uint c = 0; c < Channels; ++c) {
-        acc[r][c] = 0.0f;
-    }
-}
-for (uint step = 0; step < Inputs / 512; ++step) {
-    uint4 wv[Channels];
-    float sc[Channels];
-#pragma unroll
-    for (uint c = 0; c < Channels; ++c) {
-        if (wkind[c] == 0) {
-            wv[c] = *(const device uint4*)(wrow[c] + step * 128);
-            sc[c] = mxfp8_scale(srow[c][step * 16]);
-        } else {
-            sc[c] = 1.0f;
-        }
-    }
-#pragma unroll
-    for (uint sub = 0; sub < 4; ++sub) {
-        float4 w4[Channels];
-#pragma unroll
-        for (uint c = 0; c < Channels; ++c) {
-            if (wkind[c] == 0) {
-                w4[c] = e4m3_values(wv[c][sub]);
-            } else {
-                uint2 wp = *(const device uint2*)(wrow[c] + step * 256 + sub * 2);
-                w4[c] = float4(bf16_low(wp.x), bf16_high(wp.x), bf16_low(wp.y), bf16_high(wp.y));
-            }
-        }
-#pragma unroll
-        for (uint r = 0; r < Rows; ++r) {
-            uint2 xp = *(const device uint2*)(xin + size_t(r) * (Inputs / 2) + step * 256 + sub * 2);
-            float4 xv = float4(bf16_low(xp.x), bf16_high(xp.x), bf16_low(xp.y), bf16_high(xp.y));
-#pragma unroll
-            for (uint c = 0; c < Channels; ++c) {
-                acc[r][c] = fma(dot(xv, w4[c]), sc[c], acc[r][c]);
-            }
-        }
-    }
-}
+float acc[Rows][Channels] = {};
+project_rows<Rows, Inputs, Channels, true>((const device uint*)x, lane, weights, acc);
 #pragma unroll
 for (uint r = 0; r < Rows; ++r) {
 #pragma unroll

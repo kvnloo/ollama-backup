@@ -51,6 +51,9 @@ func loadHyperConnection(linears model.LinearFactory, tensors map[string]*mlx.Ar
 		if h.BlockInject, err = requiredLinear(linears, prefix+".block_inject_weight"); err != nil {
 			return nil, err
 		}
+		if outputs := h.BlockInject.OutputDim(); outputs != cfg.HCCount {
+			return nil, fmt.Errorf("%s.block_inject_weight has %d outputs, want %d", prefix, outputs, cfg.HCCount)
+		}
 		if packed := packHyperConnectionInput(h.InputMixDown, h.BlockInject); packed != nil {
 			h.PackedInput = packed
 			h.InputMixDown = nil

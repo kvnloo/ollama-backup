@@ -10,9 +10,6 @@ import (
 	"github.com/ollama/ollama/mlx/mlxtest"
 )
 
-// requireBF16Match checks got against want within bf16 rounding, logging the
-// fraction of outputs equal bit for bit: both arrive in BF16, where equal
-// fp32 values are equal bits. It returns that fraction.
 // requireBF16Identical requires got to equal want bit for bit.
 func requireBF16Identical(t *mlxtest.T, label string, got, want *mlx.Array) {
 	t.Helper()
@@ -21,6 +18,8 @@ func requireBF16Identical(t *mlxtest.T, label string, got, want *mlx.Array) {
 	}
 }
 
+// requireBF16Match checks the rounding tolerance and returns the fraction
+// of outputs that match bit for bit.
 func requireBF16Match(t *mlxtest.T, label string, got, want *mlx.Array) float64 {
 	t.Helper()
 	requireBF16Close(t, label, got, want)
@@ -85,7 +84,7 @@ func logBF16Identical(t *mlxtest.T, label string, got, want *mlx.Array) float64 
 	gv, wv := bf16Floats(t, label, got, want)
 	same := 0
 	for i := range wv {
-		if gv[i] == wv[i] {
+		if math.Float32bits(gv[i]) == math.Float32bits(wv[i]) {
 			same++
 		}
 	}
@@ -188,6 +187,35 @@ func TestHCUpMixMatchesGraph(t *testing.T) {
 	})
 }
 
+func TestHCMixSignedZero(t *testing.T) {
+	mlxtest.Run(t, func(t *mlxtest.T) {
+		if !mlx.MetalIsAvailable() {
+			t.Skip("Metal unavailable")
+		}
+		const streams, hidden, inputs = 4, 8, 32
+		w := randomMXFP8(rand.New(rand.NewPCG(17, 23)), streams*hidden, inputs)
+		x := mlx.Zeros(mlx.DTypeBFloat16, 1, inputs)
+		values := make([]float32, streams*hidden)
+		for i := range values {
+			values[i] = math.Float32frombits(1 << 31)
+		}
+		normed := mlx.FromValues(values, 1, streams*hidden).AsType(mlx.DTypeBFloat16)
+		mix := mxfp8Project(w.linear(), x)
+		count := mlx.NewScalarArray(streams).AsType(mlx.DTypeBFloat16)
+		want := hyperConnectionMix(normed.Reshape(1, 1, streams, hidden), mix.Reshape(1, 1, streams, hidden), count)
+		if logBF16Identical(t, "negative vs positive zero", normed, mix) != 0 {
+			t.Fatal("expected opposite signs for every zero")
+		}
+		plain := hcMix(normed, mix, streams, hidden)
+		fused := hcUpMix(w.linear(), x, normed, streams, hidden, streams)
+		if plain == nil || fused == nil {
+			t.Fatal("mix kernel declined signed-zero fixture")
+		}
+		requireBF16Identical(t, "mix signed zero", plain, want)
+		requireBF16Identical(t, "up mix signed zero", fused, want)
+	})
+}
+
 // PrepareNormed's fused path matches the graph path at the model's real
 // dimensions, including the packed inject logits Inject reads from the fused
 // down projection's raw output. The row count past the kernels' reach exercises
@@ -286,6 +314,12 @@ func TestHCKernelsDecline(t *testing.T) {
 			{"mix size mismatch", func() bool {
 				return hcMix(rows(1, streams*hidden), rows(2, streams*hidden), streams, hidden) == nil
 			}},
+			{"mix wrong tail", func() bool {
+				return hcMix(rows(1, 16), rows(1, 16), streams, 2) == nil
+			}},
+			{"up mix wrong tail", func() bool {
+				return hcUpMix(up.linear(), rows(2, lowRank), rows(1, 2*streams*hidden), streams, hidden, streams) == nil
+			}},
 			{"inject branch width", func() bool {
 				return hcInject(rows(1, hidden), rows(1, 2*hidden), rows(1, 10),
 					1, hidden, 10, 0) == nil
@@ -299,7 +333,30 @@ func TestHCKernelsDecline(t *testing.T) {
 			}},
 		} {
 			if !c.declined() {
-				t.Fatalf("%s: kernel took a shape it must decline", c.name)
+				t.Errorf("%s: kernel took a shape it must decline", c.name)
+			}
+		}
+		// Keep all flat sizes valid, including the norm's 256-thread width.
+		const width = 256
+		for _, c := range []struct {
+			name                       string
+			rows, tail, stride, offset int
+		}{
+			{"short packed logits", 1, streams * width, 2, 1},
+			{"past row end", 1, streams * width, 5, 2},
+			{"negative offset", 1, streams * width, 5, -1},
+			{"overflowing offset", 1, streams * width, 5, math.MaxInt},
+			{"wrong residual tail", 2, 2 * streams * width, 5, 1},
+		} {
+			residual := rows(1, c.tail)
+			branch := rows(c.rows, width)
+			logits := rows(c.rows, c.stride)
+			if hcInject(residual, branch, logits, streams, width, c.stride, c.offset) != nil {
+				t.Errorf("inject accepted %s", c.name)
+			}
+			out, norm := hcInjectNorm(residual, branch, logits, streams, width, c.stride, c.offset, rows(streams, width), 1e-6)
+			if out != nil || norm != nil {
+				t.Errorf("inject+norm accepted %s", c.name)
 			}
 		}
 	})

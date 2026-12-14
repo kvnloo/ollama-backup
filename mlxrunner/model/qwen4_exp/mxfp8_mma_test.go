@@ -23,6 +23,7 @@ func TestMXFP8MMAMatchesQuantizedMatmul(t *testing.T) {
 			{2048, 512},
 			{512, 2048},
 			{1, 2048},
+			{1, 128},
 		} {
 			w := randomMXFP8(random, c.outputs, c.inputs)
 			for _, rows := range []int{1, 3, 8, 16, 24, 32} {
@@ -39,6 +40,68 @@ func TestMXFP8MMAMatchesQuantizedMatmul(t *testing.T) {
 						t.Fatalf("%dx%d rows %d split %d: MMA kernel declined a supported shape", c.outputs, c.inputs, rows, split)
 					}
 					requireBF16Close(t, fmt.Sprintf("mma %dx%d/%d rows %d", c.outputs, c.inputs, split, rows), mma, want)
+				}
+			}
+		}
+	})
+}
+
+func TestMXFP8FusedWeightLayouts(t *testing.T) {
+	mlxtest.Run(t, func(t *mlxtest.T) {
+		if !mlx.MetalIsAvailable() {
+			t.Skip("Metal unavailable")
+		}
+		const inputs, streams, hidden = 512, 4, 8
+		const outputs = streams * hidden
+		x := mlx.Zeros(mlx.DTypeBFloat16, 1, inputs)
+		normed := mlx.Zeros(mlx.DTypeBFloat16, 1, outputs)
+		w := randomMXFP8(rand.New(rand.NewPCG(7, 19)), outputs, inputs)
+		for name, bad := range map[string]mxfp8Weight{
+			"code dtype":  {w.w.AsType(mlx.DTypeUint8), w.scales},
+			"scale dtype": {w.w, w.scales.AsType(mlx.DTypeFloat32)},
+			"scale rank":  {w.w, w.scales.Reshape(outputs, inputs/32, 1)},
+		} {
+			if hcUpMix(bad.linear(), x, normed, streams, hidden, streams) != nil {
+				t.Errorf("up mix accepted invalid %s", name)
+			}
+			if mid, _ := mxfp8SharedExpert(x, bad.linear(), w.linear(), nil); mid != nil {
+				t.Errorf("shared expert accepted invalid %s", name)
+			}
+		}
+	})
+}
+
+func TestMXFP8MMAMixedScales(t *testing.T) {
+	mlxtest.Run(t, func(t *mlxtest.T) {
+		if !mlx.MetalIsAvailable() {
+			t.Skip("Metal unavailable")
+		}
+		// The first block contributes 2^126 * 1 * 2^-126. The next has
+		// zero codes, but its scale used to flush the first block to zero.
+		const inputs, outputs = 512, 1024
+		values := make([]float32, inputs)
+		values[0] = 0x1p126
+		x := mlx.FromValues(values, 1, inputs).AsType(mlx.DTypeBFloat16)
+		codes := make([]uint32, outputs*inputs/4)
+		scales := make([]uint8, outputs*inputs/32)
+		for i := range outputs {
+			codes[i*inputs/4] = 0x38
+			scales[i*inputs/32] = 1
+			scales[i*inputs/32+1] = 254
+		}
+		w := mxfp8Weight{mlx.FromValues(codes, outputs, inputs/4), mlx.FromValues(scales, outputs, inputs/32)}
+		split, tiles := mxfp8MMASplit(outputs/8, inputs/32)
+		mma := mxfp8MMA(x, w.w, w.scales, split, tiles)
+		if split != 8 || mma == nil {
+			t.Fatalf("expected split-8 MMA, got split %d, declined %t", split, mma == nil)
+		}
+		want := stockMXFP8(x, w)
+		for name, got := range map[string]*mlx.Array{"project": mxfp8Project(w.linear(), x), "mma": mma} {
+			gv, wv := bf16Floats(t, name, got, want)
+			for i := range wv {
+				if wv[i] != 1 || gv[i] != wv[i] {
+					t.Errorf("%s[%d] = %v, stock = %v, want 1", name, i, gv[i], wv[i])
+					break
 				}
 			}
 		}
@@ -91,20 +154,6 @@ func TestMXFP8MMAFlatRowsMatchReshaped(t *testing.T) {
 			t.Skip("Metal unavailable")
 		}
 		random := rand.New(rand.NewPCG(7, 11))
-		requireExact := func(label string, got, want *mlx.Array) {
-			t.Helper()
-			g, w := got.AsType(mlx.DTypeFloat32), want.AsType(mlx.DTypeFloat32)
-			mlx.Eval(g, w)
-			gv, wv := g.Floats(), w.Floats()
-			if len(gv) != len(wv) {
-				t.Fatalf("%s length %d, want %d", label, len(gv), len(wv))
-			}
-			for i := range wv {
-				if gv[i] != wv[i] {
-					t.Fatalf("%s[%d] = %v, want %v", label, i, gv[i], wv[i])
-				}
-			}
-		}
 		for _, c := range []struct{ outputs, inputs int }{
 			{260, 8192},
 			{8192, 256},
@@ -129,14 +178,14 @@ func TestMXFP8MMAFlatRowsMatchReshaped(t *testing.T) {
 				if got.Dim(0) != 1 || got.Dim(1) != rows || got.Dim(2) != c.outputs {
 					t.Fatalf("flat MMA shape %v, want [1 %d %d]", got.Dims(), rows, c.outputs)
 				}
-				requireExact(fmt.Sprintf("flat mma %dx%d rows %d", c.outputs, c.inputs, rows), got, want)
+				requireBF16Identical(t, fmt.Sprintf("flat mma %dx%d rows %d", c.outputs, c.inputs, rows), got, want)
 				if raw2, silu2 := mxfp8MMASiLU(x2, w.w, w.scales, 1, 2, 4, 16); raw2 != nil {
 					raw3, silu3 := mxfp8MMASiLU(x3, w.w, w.scales, 1, 2, 4, 16)
 					if raw3 == nil {
 						t.Fatalf("flat SiLU MMA declined a supported shape")
 					}
-					requireExact(fmt.Sprintf("flat silu raw %dx%d rows %d", c.outputs, c.inputs, rows), raw3, raw2)
-					requireExact(fmt.Sprintf("flat silu head %dx%d rows %d", c.outputs, c.inputs, rows), silu3, silu2)
+					requireBF16Identical(t, fmt.Sprintf("flat silu raw %dx%d rows %d", c.outputs, c.inputs, rows), raw3, raw2)
+					requireBF16Identical(t, fmt.Sprintf("flat silu head %dx%d rows %d", c.outputs, c.inputs, rows), silu3, silu2)
 				}
 			}
 		}

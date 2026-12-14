@@ -23,6 +23,17 @@ inline T mlx_silu(T x, float count) {
 }
 `
 
+// hcStreamRows checks the flat stream layout before sizing the grid. The
+// output shape keeps the leading dimensions, so a matching total size alone
+// cannot establish how many rows the kernel can write.
+func hcStreamRows(x *mlx.Array, streams, hidden int) int {
+	if x.NumDims() != 2 && x.NumDims() != 3 || streams < 1 || hidden < 1 ||
+		streams > math.MaxInt32/hidden || x.Dim(-1) != streams*hidden {
+		return 0
+	}
+	return x.Size() / (streams * hidden)
+}
+
 // hcUpMix is the connection's up projection with its stream mix folded into
 // the epilogue: x [B, L, inputs] in BF16 against an MXFP8 weight [streams *
 // hidden, inputs] whose output column s * hidden + j gates stream s of normed
@@ -33,18 +44,12 @@ inline T mlx_silu(T x, float count) {
 // the rows flat, which the caller's reshape used to materialize.
 func hcUpMix(l nn.LinearLayer, x, normed *mlx.Array, streams, hidden int, count float32) *mlx.Array {
 	q := mxfp8Linear(l)
-	if q == nil || !mlx.MetalIsAvailable() || x.NumDims() != 2 && x.NumDims() != 3 || x.DType() != mlx.DTypeBFloat16 ||
-		normed.NumDims() != 2 && normed.NumDims() != 3 || normed.DType() != mlx.DTypeBFloat16 {
+	if q == nil || normed.DType() != mlx.DTypeBFloat16 {
 		return nil
 	}
-	dims := x.Dims()
-	inputs := dims[len(dims)-1]
-	rows := x.Size() / inputs
-	outputs := streams * hidden
-	blocks := inputs / 32
-	if normed.Size() != rows*outputs || rows < 1 || rows > 32 || hidden < 8 || hidden%8 != 0 || streams < 1 || streams > mxfp8MMAMaxSimdgroups ||
-		inputs%32 != 0 || blocks < 1 || q.Weight.Dim(0) != outputs || q.Weight.Dim(1) != inputs/4 ||
-		q.Scales.NumDims() != 2 || q.Scales.Dim(0) != outputs || q.Scales.Dim(1) != blocks {
+	rows := mxfp8ProjectionShape(x, q.Weight, q.Scales, 32, 32)
+	if rows == 0 || hcStreamRows(normed, streams, hidden) != rows || hidden%8 != 0 ||
+		streams > mxfp8MMAMaxSimdgroups || q.Weight.Dim(0) != streams*hidden {
 		return nil
 	}
 	// One threadgroup per 8 hidden columns, its streams SIMD groups the
@@ -56,7 +61,7 @@ func hcUpMix(l nn.LinearLayer, x, normed *mlx.Array, streams, hidden int, count 
 		Ints: []mlx.KernelIntArg{
 			{Name: "Rank", Value: x.NumDims()},
 			{Name: "RowTiles", Value: (rows + 7) / 8},
-			{Name: "Inputs", Value: inputs},
+			{Name: "Inputs", Value: x.Dim(-1)},
 			{Name: "Streams", Value: streams},
 			{Name: "Hidden", Value: hidden},
 			{Name: "CountBits", Value: int(math.Float32bits(count))},
@@ -104,8 +109,8 @@ for (uint i = sg; i < RowTiles * 2; i += Streams) {
     if (m >= rows) {
         continue;
     }
-    T sum = T(partial[0][i][lane]);
-    for (uint s = 1; s < Streams; ++s) {
+    T sum = T(0.0f);
+    for (uint s = 0; s < Streams; ++s) {
         sum = T(float(sum) + partial[s][i][lane]);
     }
     branch[m * Hidden + j] = T(float(sum) / fcount);
@@ -120,11 +125,11 @@ for (uint i = sg; i < RowTiles * 2; i += Streams) {
 // count. It returns [B, L, hidden] in normed's dtype, or nil when the Metal
 // kernel cannot take the inputs.
 func hcMix(normed, mix *mlx.Array, streams, hidden int) *mlx.Array {
-	if !mlx.MetalIsAvailable() || normed.NumDims() != 2 && normed.NumDims() != 3 || mix.NumDims() != 2 && mix.NumDims() != 3 {
+	if !mlx.MetalIsAvailable() {
 		return nil
 	}
-	rows := normed.Size() / (streams * hidden)
-	if mix.Size() != normed.Size() || rows < 1 {
+	rows := hcStreamRows(normed, streams, hidden)
+	if rows < 1 || hcStreamRows(mix, streams, hidden) != rows {
 		return nil
 	}
 	out, ok := hcMixKernel.ApplyMetal(mlx.KernelLaunch{
@@ -160,6 +165,18 @@ branch[row * Hidden + j] = T(float(sum) / float(Streams));
 `},
 })
 
+// hcInjectRows requires one logit per stream within each packed row.
+func hcInjectRows(residual, branch, logits *mlx.Array, streams, hidden, stride, offset int) int {
+	if !mlx.MetalIsAvailable() || stride < streams || stride > math.MaxInt32 || offset < 0 || offset > stride-streams {
+		return 0
+	}
+	rows := hcStreamRows(residual, streams, hidden)
+	if rows < 1 || branch.Size() != rows*hidden || logits.Size() != rows*stride {
+		return 0
+	}
+	return rows
+}
+
 // hcInject adds a branch result back into the residual streams: residual
 // [rows, S, H] plus 2*sigmoid(logit/S) times branch [rows, H], where each
 // row's S logits sit at logitOffset within packed rows of logitStride
@@ -169,11 +186,8 @@ branch[row * Hidden + j] = T(float(sum) / float(Streams));
 // arrive; it returns the residual's shape. streamCount and hidden come as
 // parameters, not from the arrays' dimensions.
 func hcInject(residual, branch, logits *mlx.Array, streamCount, hidden, logitStride, logitOffset int) *mlx.Array {
-	if !mlx.MetalIsAvailable() || residual.NumDims() != 2 && residual.NumDims() != 3 {
-		return nil
-	}
-	rows := residual.Size() / (streamCount * hidden)
-	if rows < 1 || branch.Size() != rows*hidden || logits.Size() != rows*logitStride {
+	rows := hcInjectRows(residual, branch, logits, streamCount, hidden, logitStride, logitOffset)
+	if rows == 0 {
 		return nil
 	}
 	out, ok := hcInjectKernel.ApplyMetal(mlx.KernelLaunch{
@@ -222,13 +236,9 @@ out[row * Streams * Hidden + i] = T(float(residual[row * Streams * Hidden + i]) 
 // hcInjectNorm reads the same flat inputs as hcInject and returns both the
 // injected residual and its stream norm in the residual's shape.
 func hcInjectNorm(residual, branch, logits *mlx.Array, streamCount, hidden, logitStride, logitOffset int, weight *mlx.Array, eps float32) (*mlx.Array, *mlx.Array) {
-	if !mlx.MetalIsAvailable() || residual.NumDims() != 2 && residual.NumDims() != 3 {
-		return nil, nil
-	}
-	rows := residual.Size() / (streamCount * hidden)
+	rows := hcInjectRows(residual, branch, logits, streamCount, hidden, logitStride, logitOffset)
 	const threads = 256
-	if rows < 1 || hidden%threads != 0 || weight.Size() != streamCount*hidden ||
-		branch.Size() != rows*hidden || logits.Size() != rows*logitStride {
+	if rows == 0 || hidden%threads != 0 || weight.Size() != streamCount*hidden {
 		return nil, nil
 	}
 	shape := kernelTailShape(residual, streamCount*hidden)

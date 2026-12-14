@@ -45,11 +45,66 @@ func TestMXFP8RowsMatchesQuantizedMatmul(t *testing.T) {
 	})
 }
 
+func TestMXFP8BlockCancellation(t *testing.T) {
+	mlxtest.Run(t, func(t *mlxtest.T) {
+		if !mlx.MetalIsAvailable() {
+			t.Skip("Metal unavailable")
+		}
+		const rows, inputs, outputs = 2, 1024, 1024
+		values := make([]float32, rows*inputs)
+		for r := range rows {
+			for j := range 4 {
+				values[r*inputs+j] = 1
+				values[r*inputs+4+j] = -1
+				values[r*inputs+28+j] = -1
+			}
+		}
+		x := mlx.FromValues(values, rows, inputs).AsType(mlx.DTypeBFloat16)
+		// Four +448 and four -448 products cancel before scaling by 2^127.
+		// Alternate adjacent dots with dots at opposite ends of the block.
+		codes := make([]uint32, outputs*inputs/4)
+		scales := make([]uint8, outputs*inputs/32)
+		for i := range outputs {
+			codes[i*inputs/4] = 0x7e7e7e7e
+			codes[i*inputs/4+1+6*(i%2)] = 0x7e7e7e7e
+			scales[i*inputs/32] = 254
+		}
+		w := mxfp8Weight{mlx.FromValues(codes, outputs, inputs/4), mlx.FromValues(scales, outputs, inputs/32)}
+		first := mxfp8Weight{w.w.Slice(mlx.Slice(0), mlx.Slice()), w.scales.Slice(mlx.Slice(0), mlx.Slice())}
+		single := mxfp8Rows(x, w.w, w.scales, mxfp8RowsChannels, mxfp8RowsSimdgroups)
+		multi := mxfp8MultiRows(x, []mxfp8RowsSlot{{Weight: w.w, Scales: w.scales}}, mxfp8RowsChannels, mxfp8RowsSimdgroups)
+		mid, logit := mxfp8SharedExpert(x, w.linear(), w.linear(), first.linear())
+		if single == nil || multi == nil || mid == nil || logit == nil {
+			t.Fatal("a row kernel declined the cancellation fixture")
+		}
+		want := stockMXFP8(x, w)
+		wantMid := mlx.SwiGLU(want, want)
+		for _, c := range []struct {
+			name      string
+			got, want *mlx.Array
+		}{
+			{"rows", single, want},
+			{"project", mxfp8Project(w.linear(), x), want},
+			{"multi", multi[0], want},
+			{"shared SwiGLU", mid, wantMid},
+			{"shared gate", logit, stockMXFP8(x, first)},
+		} {
+			gv, wv := bf16Floats(t, c.name, c.got, c.want)
+			for i := range wv {
+				if wv[i] != 0 || gv[i] != wv[i] {
+					t.Errorf("%s[%d] = %v, stock = %v, want 0", c.name, i, gv[i], wv[i])
+					break
+				}
+			}
+		}
+	})
+}
+
 // Every E8M0 scale times every E4M3 code against its exact value: each
 // output repeats one pair across the inputs, and rows of 2^-120, 1 and 2^100
 // make its sums exact from the smallest scales to the largest, where only
 // the 2^-120 row's are finite. Neighboring outputs take neighboring scales,
-// so a tile's lanes fold theirs at different powers of two. The NaN code
+// so a tile's lanes apply different powers of two. The NaN code
 // decodes as 480, and scale 0, 2^-127, gives zero as it does in MLX's
 // kernels. Where a product, scaled or not, falls below float's normal range,
 // the result depends on how a kernel orders its sums, so those go unchecked.
