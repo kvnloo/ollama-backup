@@ -896,7 +896,7 @@ func TestChatPromptSegmentsFitAtNumCtx(t *testing.T) {
 
 func TestChatPromptTruncationSkipsLeadingToolResults(t *testing.T) {
 	// Count whitespace-separated words so the test controls which suffixes fit.
-	tokenize := func(_ context.Context, s string) ([]int, error) {
+	tokenize := func(_ context.Context, s string, _ []llm.PromptSegment) ([]int, error) {
 		return make([]int, len(strings.Fields(s))), nil
 	}
 
@@ -953,7 +953,7 @@ func TestChatPromptTruncationSkipsLeadingToolResults(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			m := Model{Config: testConfigWithRenderer("qwen3.5")}
 			opts := api.Options{Runner: api.Runner{NumCtx: tt.limit}}
-			prompt, _, err := chatPrompt(t.Context(), &m, tokenize, &opts, tt.msgs, nil, &api.ThinkValue{Value: false}, true)
+			prompt, _, _, err := chatPrompt(t.Context(), &m, tokenize, &opts, tt.msgs, nil, &api.ThinkValue{Value: false}, true)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -971,5 +971,30 @@ func TestChatPromptTruncationSkipsLeadingToolResults(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestChatPromptKeepsLeadingToolResultWithoutTruncation(t *testing.T) {
+	tokenize := func(_ context.Context, s string, _ []llm.PromptSegment) ([]int, error) {
+		return make([]int, len(strings.Fields(s))), nil
+	}
+
+	// A caller can send history that already starts with a tool result. When
+	// it fits, nothing is truncated, so the tool result must stay.
+	msgs := []api.Message{
+		{Role: "tool", ToolName: "get_weather", ToolCallID: "call_1", Content: "sunny"},
+		{Role: "user", Content: "and tomorrow?"},
+	}
+
+	m := Model{Config: testConfigWithRenderer("qwen3.5")}
+	opts := api.Options{Runner: api.Runner{NumCtx: 1000}}
+	prompt, _, _, err := chatPrompt(t.Context(), &m, tokenize, &opts, msgs, nil, &api.ThinkValue{Value: false}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, s := range []string{"sunny", "and tomorrow?"} {
+		if !strings.Contains(prompt, s) {
+			t.Errorf("prompt %q is missing %q", prompt, s)
+		}
 	}
 }
