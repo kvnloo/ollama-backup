@@ -169,6 +169,14 @@ func (d *dflashDraftSession) propose(current *mlx.Array, maxTokens int) *draftCa
 	if n <= 0 || d.ctxOffset+d.pendingCount == 0 {
 		return nil
 	}
+	completed := false
+	defer func() {
+		if completed || !d.blockOutstanding {
+			return
+		}
+		d.blockOutstanding = false
+		discardScheduledSnapshots(spec.draftKV)
+	}()
 	var candidates *draftCandidates
 	mlx.ScopedArrays(func() []*mlx.Array {
 		hidden, _ := spec.draft.Forward(d.prepareBlock(current, n), cache.Layers(spec.targets), cache.Layers(spec.draftKV))
@@ -178,6 +186,7 @@ func (d *dflashDraftSession) propose(current *mlx.Array, maxTokens int) *draftCa
 		candidates = d.selectBlock(hidden, current, n)
 		return candidates.Arrays()
 	})
+	completed = true
 	return candidates
 }
 
@@ -213,10 +222,25 @@ func proposeDFlashBatch(sessions []*dflashDraftSession, current []*mlx.Array, n,
 	spec := sessions[0].drafter.spec
 	draft := spec.draft.(dflashBatchModel)
 	candidates := make([]*draftCandidates, len(sessions))
+	completed := false
+	entered := 0
+	defer func() {
+		if completed {
+			return
+		}
+		for _, session := range sessions[:entered] {
+			if !session.blockOutstanding {
+				continue
+			}
+			session.blockOutstanding = false
+			discardScheduledSnapshots(session.drafter.spec.draftKV)
+		}
+	}()
 	mlx.ScopedAsyncEval(func() []*mlx.Array {
 		rows := make([]*batch.Batch, len(sessions))
 		caches := make([][]cache.Cache, len(sessions))
 		for i, session := range sessions {
+			entered = i + 1
 			rows[i] = session.prepareBlock(current[i], n)
 			caches[i] = session.drafter.spec.draftKV
 		}
@@ -257,6 +281,7 @@ func proposeDFlashBatch(sessions []*dflashDraftSession, current []*mlx.Array, n,
 		}
 		return arrays
 	})
+	completed = true
 	return candidates
 }
 
