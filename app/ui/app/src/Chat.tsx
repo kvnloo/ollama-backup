@@ -93,10 +93,6 @@ export function Chat() {
     const box = composer.current;
     if (!box) return;
     const fit = new ResizeObserver(() => {
-      // A chat with nothing to scroll shows no scroll bar, though it's a
-      // pixel taller than the view, so it bounces.
-      const el = scroller.current;
-      el?.toggleAttribute("data-short", el.scrollHeight - el.clientHeight <= 1);
       // Room for the last reply's model and time, which take none of
       // their own, and some air above the box.
       if (pad.current) pad.current.style.height = box.offsetHeight + 36 + "px";
@@ -175,9 +171,7 @@ function IncognitoIntro() {
   return (
     <div className="mb-6 flex animate-fade items-center gap-2.5 text-ink">
       <Icon name="ghost" size={22} />
-      <h1 className="m-0 text-[26px] font-semibold tracking-[-0.4px]">
-        You're incognito
-      </h1>
+      <h1 className="m-0 text-[26px] font-semibold">You're incognito</h1>
     </div>
   );
 }

@@ -477,7 +477,7 @@ export function UserBubble({ children }: { children: ReactNode }) {
 }
 
 const bubble =
-  "max-w-[560px] rounded-[20px] bg-ink px-4 py-2 text-[15px] leading-6 [overflow-wrap:anywhere] whitespace-pre-wrap text-page selection:bg-page/30";
+  "max-w-[560px] rounded-[20px] bg-ink px-4 py-2 text-[14px] leading-[22px] [overflow-wrap:anywhere] whitespace-pre-wrap text-page selection:bg-page/30";
 
 // Separator is when a message was sent, in the middle above it.
 function Separator({ children }: { children: ReactNode }) {
@@ -548,7 +548,7 @@ const BlockView = memo(function BlockView({
   switch (b.kind) {
     case "text":
       return b.text?.trim() ? (
-        <div className="text-[15px] leading-6 [overflow-wrap:anywhere] text-ink">
+        <div className="text-[14px] leading-[22px] [overflow-wrap:anywhere] text-ink">
           <Markdown text={b.text} live={live} />
         </div>
       ) : null;

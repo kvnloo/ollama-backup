@@ -4,7 +4,7 @@ import { useStore } from "./store";
 export function Hello() {
   const name = useStore((s) => s.app?.user.firstName);
   return (
-    <h1 className="m-0 mb-7 text-center text-[26px] font-semibold tracking-[-0.4px] text-ink">
+    <h1 className="m-0 mb-7 text-center text-[26px] font-semibold text-ink">
       What can I do for you{name ? `, ${name}` : ""}?
     </h1>
   );

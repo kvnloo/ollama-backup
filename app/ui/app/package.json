@@ -10,6 +10,8 @@
     "format": "prettier --write src index.html"
   },
   "dependencies": {
+    "highlight.js": "~11.11.0",
+    "lowlight": "^3.3.0",
     "react": "^19.1.0",
     "react-dom": "^19.1.0",
     "react-markdown": "^10.1.0",

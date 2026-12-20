@@ -203,24 +203,40 @@ function matchesIn(root: Element, query: string, had: number) {
         : NodeFilter.FILTER_REJECT;
     },
   });
-  for (
-    let n = walker.nextNode();
-    n && had + out.length < 1000;
-    n = walker.nextNode()
-  ) {
-    const text = (n as Text).data.toLocaleLowerCase();
+  // Its colors cut code into pieces, so a block of it is searched as one.
+  const runs: Text[][] = [];
+  let block: Element | null = null;
+  for (let n = walker.nextNode(); n; n = walker.nextNode()) {
+    const pre = n.parentElement!.closest("pre");
+    if (pre && pre === block) runs[runs.length - 1].push(n as Text);
+    else runs.push([n as Text]);
+    block = pre;
+  }
+  for (const run of runs) {
+    const text = run
+      .map((t) => t.data)
+      .join("")
+      .toLocaleLowerCase();
     for (
       let i = text.indexOf(needle);
       i >= 0 && had + out.length < 1000;
       i = text.indexOf(needle, i + needle.length)
     ) {
       const r = document.createRange();
-      r.setStart(n, i);
-      r.setEnd(n, i + query.length);
+      r.setStart(...place(run, i));
+      r.setEnd(...place(run, i + query.length - 1, 1));
       out.push(r);
     }
   }
   return out;
+}
+
+// place is the piece of a run that has its character at i, and where in it,
+// or so much after.
+function place(run: Text[], i: number, after = 0): [Text, number] {
+  let n = 0;
+  while (i >= run[n].length && n < run.length - 1) i -= run[n++].length;
+  return [run[n], Math.min(i + after, run[n].length)];
 }
 
 // firstOnScreen is the first match below the top of what's showing, so a
@@ -260,8 +276,7 @@ function paint() {
     const look = light(r.startContainer.parentElement!)
       ? `mix-blend-lighten ${now ? "bg-[rgb(180,83,9)]" : "bg-[rgb(92,45,8)]"}`
       : `mix-blend-multiply ${now ? "bg-[rgb(250,204,21)]" : "bg-[rgba(250,204,21,0.4)]"}`;
-    for (const rect of r.getClientRects()) {
-      if (!rect.width || !rect.height) continue;
+    for (const rect of joined(r.getClientRects())) {
       const mark = document.createElement("div");
       mark.className = `absolute rounded-[3px] ${look} ${over ? "z-[2]" : ""}`;
       Object.assign(mark.style, {
@@ -274,6 +289,20 @@ function paint() {
     }
   });
   for (const [host, { layer }] of layers) host.append(layer);
+}
+
+// joined makes one box of those side by side, as a match in colored code has
+// one for each color.
+function joined(rects: DOMRectList) {
+  const out: DOMRect[] = [];
+  for (const r of rects) {
+    if (!r.width || !r.height) continue;
+    const last = out[out.length - 1];
+    if (last && Math.abs(last.top - r.top) < 1 && last.right > r.left - 1)
+      last.width = r.right - last.left;
+    else out.push(r);
+  }
+  return out;
 }
 
 // light says an element's text is light, on something dark.

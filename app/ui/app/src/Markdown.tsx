@@ -1,6 +1,7 @@
 import { memo, useEffect, useRef, useState, type ReactNode } from "react";
 import ReactMarkdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
+import { Highlight } from "./Highlight";
 import { CopyButton } from "./ui";
 
 // These stay the same from one drawing to the next, so a reply streaming in
@@ -14,6 +15,18 @@ const components: Components = {
   ),
   img: ({ alt }) => (alt ? <span>{alt}</span> : null),
   pre: ({ children }) => <Code>{children}</Code>,
+  code: ({ className, children }) => {
+    const language = className?.match(/language-(\S+)/)?.[1];
+    return (
+      <code>
+        {language ? (
+          <Highlight code={String(children ?? "")} language={language} />
+        ) : (
+          children
+        )}
+      </code>
+    );
+  },
 };
 
 // Code is a block of code, with a button that copies it.

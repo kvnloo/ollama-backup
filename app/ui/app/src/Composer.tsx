@@ -234,7 +234,7 @@ export function Composer({
                 if (typed) submit();
               }
             }}
-            className="block max-h-[200px] min-w-0 flex-1 resize-none bg-transparent py-[5px] text-[15px] leading-6 text-ink outline-0 placeholder:text-subtle"
+            className="block max-h-[200px] min-w-0 flex-1 resize-none bg-transparent py-[5px] text-[14px] leading-6 text-ink outline-0 placeholder:text-subtle"
           />
           {busy && open && (
             <button

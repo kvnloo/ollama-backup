@@ -24,9 +24,7 @@ export function Apps() {
         className="mx-auto flex max-w-[760px] flex-col gap-7 px-10 pt-[calc(var(--bar)+26px)] pb-10"
       >
         <div>
-          <h1 className="m-0 text-[28px] font-semibold tracking-[-0.6px]">
-            Apps
-          </h1>
+          <h1 className="m-0 text-[28px] font-semibold">Apps</h1>
           <p className="mt-2 text-[15px] text-text2">
             Use Ollama's models in the apps you already use.
           </p>

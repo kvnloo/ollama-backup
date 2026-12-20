@@ -63,7 +63,7 @@ export function Onboarding() {
         {step === 0 && (
           <>
             <Mark size={56} />
-            <h1 className="mt-2 text-[26px] font-semibold tracking-[-0.5px]">
+            <h1 className="mt-2 text-[26px] font-semibold">
               {name ? `Hi ${name}, I'm Ollama.` : "Hi, I'm Ollama."}
             </h1>
             <p className="text-[15px] leading-normal text-text2">
@@ -98,9 +98,7 @@ export function Onboarding() {
         )}
         {step === 1 && (
           <>
-            <h1 className="mt-2 text-[26px] font-semibold tracking-[-0.5px]">
-              Choose a model
-            </h1>
+            <h1 className="mt-2 text-[26px] font-semibold">Choose a model</h1>
             <p className="text-[15px] leading-normal text-text2">
               Ollama works with it on this {computer}. You can change it any
               time below the message box.
@@ -166,7 +164,7 @@ export function Onboarding() {
         )}
         {step === 2 && (
           <>
-            <h1 className="mt-2 text-[26px] font-semibold tracking-[-0.5px]">
+            <h1 className="mt-2 text-[26px] font-semibold">
               Use Ollama in your apps
             </h1>
             <p className="text-[15px] leading-normal text-text2">

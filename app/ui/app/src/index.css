@@ -1,18 +1,40 @@
 @import "tailwindcss";
 
+/* Ollama's own fonts, from github.com/ollama/ollama-font, with every weight in
+   each file. They're Latin only: other scripts come from the system's fonts. */
+@font-face {
+  font-family: "Ollama";
+  src: url("./fonts/Ollama.woff2") format("woff2");
+  font-weight: 100 900;
+  font-display: block;
+}
+@font-face {
+  font-family: "Ollama";
+  src: url("./fonts/Ollama-Italic.woff2") format("woff2");
+  font-weight: 100 900;
+  font-style: italic;
+  font-display: block;
+}
+@font-face {
+  font-family: "Ollama Mono";
+  src: url("./fonts/OllamaMono.woff2") format("woff2");
+  font-weight: 100 900;
+  font-display: block;
+}
+
 /* Ollama's look: white surfaces, near-black text, thin
-   neutral borders, round pills, 15-point reading text, plain replies and
+   neutral borders, round pills, 14-point reading text, plain replies and
    black message bubbles, and floating glass for what's over the page.
    Components use these names (bg-bubble, text-muted, border-line, ...)
    rather than raw colors, so the look changes here. */
 
 @theme {
   --font-sans:
-    -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI",
-    "Helvetica Neue", Helvetica, Arial, sans-serif;
-  /* Monospace looks bigger than the text around it, so it's set smaller: 13px
-     in replies, 12.5px for commands, and 12px for output and diffs. */
-  --font-mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+    "Ollama", -apple-system, BlinkMacSystemFont, "Segoe UI", Arial, sans-serif;
+  /* Monospace looks bigger than the text around it, so it's set smaller:
+     12.5px in replies and for commands, and 12px for output and diffs. */
+  --font-mono:
+    "Ollama Mono", ui-monospace, "SF Mono", Menlo, Consolas, monospace;
 
   /* How long what's beside something takes to make room for it. */
   --pane: 0.32s;
@@ -492,9 +514,20 @@
   --bar: 50px;
 }
 
+/* How dark a scroll bar is, which fades. */
+@property --thumb {
+  syntax: "<percentage>";
+  inherits: true;
+  initial-value: 0%;
+}
+
 @layer base {
   * {
     overscroll-behavior: contain;
+  }
+  /* In a chat, though, the chat scrolls on from code and output. */
+  [data-thread] * {
+    overscroll-behavior-y: auto;
   }
   html,
   body,
@@ -548,7 +581,8 @@
     outline: 2px solid color-mix(in srgb, var(--color-blue) 55%, transparent);
     outline-offset: 1px;
   }
-  /* Scroll bars are thin and show while the pointer is over what scrolls. */
+  /* Scroll bars are thin, show while something scrolls and then fade
+     (scrollbars.ts). */
   ::-webkit-scrollbar {
     width: 10px;
     height: 10px;
@@ -559,16 +593,22 @@
     border-radius: 5px;
     background-clip: padding-box;
   }
-  :hover::-webkit-scrollbar-thumb {
-    background-color: color-mix(in srgb, var(--color-ink) 18%, transparent);
+  [data-scrolling]::-webkit-scrollbar-thumb {
+    background-color: color-mix(
+      in srgb,
+      var(--color-ink) var(--thumb),
+      transparent
+    );
+  }
+  [data-scrolling="on"] {
+    --thumb: 18%;
+  }
+  [data-scrolling="off"] {
+    --thumb: 0%;
+    transition: --thumb 0.3s;
   }
   ::-webkit-scrollbar-thumb:active {
     background-color: color-mix(in srgb, var(--color-ink) 32%, transparent);
-  }
-  /* Not on what has nothing to scroll, which says so (data-short). */
-  [data-short]::-webkit-scrollbar-thumb,
-  [data-short]:hover::-webkit-scrollbar-thumb {
-    background-color: transparent;
   }
 }
 
@@ -588,7 +628,7 @@
   }
   .md :is(h1, h2, h3, h4) {
     margin: 16px 0 8px;
-    font-size: 16px;
+    font-size: 15px;
     font-weight: 600;
     color: var(--color-ink);
   }
@@ -616,7 +656,7 @@
     border-radius: 5px;
     background: rgba(127, 127, 127, 0.12);
     padding: 1px 4px;
-    font: 13px var(--font-mono);
+    font: 12.5px var(--font-mono);
   }
   .md .code {
     position: relative;
@@ -635,6 +675,35 @@
     background: none;
     padding: 0;
   }
+  /* Code's colors are the app's own, and few, so most of it stays ink. */
+  .md :is(.hljs-comment, .hljs-quote, .hljs-meta) {
+    color: var(--color-muted);
+  }
+  .md :is(.hljs-keyword, .hljs-name, .hljs-section, .hljs-selector-tag) {
+    color: var(--color-blue);
+  }
+  .md :is(.hljs-string, .hljs-regexp, .hljs-link, .hljs-addition) {
+    color: var(--color-green);
+  }
+  .md
+    :is(
+      .hljs-number,
+      .hljs-literal,
+      .hljs-literal .hljs-keyword,
+      .hljs-symbol,
+      .hljs-type,
+      .hljs-attr,
+      .hljs-attribute,
+      .hljs-title.class_
+    ) {
+    color: var(--color-cyan);
+  }
+  .md .hljs-subst {
+    color: var(--color-ink);
+  }
+  .md .hljs-deletion {
+    color: var(--color-red);
+  }
   .md blockquote {
     margin: 0 0 12px;
     border-left: 3px solid var(--color-line2);
@@ -646,7 +715,7 @@
   .md table {
     margin: 0 0 12px;
     border-collapse: collapse;
-    font-size: 14px;
+    font-size: 13px;
   }
   .md :is(th, td) {
     border: 1px solid var(--color-line);

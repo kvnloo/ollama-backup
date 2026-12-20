@@ -78,7 +78,7 @@ export function Ask({
         </span>
         <div className="min-w-0 flex-1">
           <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5">
-            <div className="text-[16px] leading-[22px] font-semibold">
+            <div className="text-[15px] leading-[22px] font-semibold">
               {title}
             </div>
             {badge}
@@ -118,7 +118,7 @@ export function Ask({
                 {i + 1}
               </span>
               <span className="flex min-w-0 flex-col gap-0.5 pt-px">
-                <span className="text-[15px] leading-[22px] font-medium">
+                <span className="text-[14px] leading-[22px] font-medium">
                   {a.label}
                 </span>
                 {a.note && (

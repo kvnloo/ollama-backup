@@ -94,37 +94,42 @@ export function Sidebar() {
         </button>
       </div>
       <Search query={search} />
+      {/* The scroll bar's room is the margin at the right, so rows are as wide
+          with one as without. A pixel taller than the view, so a short list
+          bounces too. */}
       <div
         ref={list}
-        className="relative flex min-h-0 flex-1 flex-col gap-px overflow-y-auto px-2.5 pt-2 pb-2"
+        className="min-h-0 flex-1 overflow-y-auto [scrollbar-gutter:stable]"
       >
-        <div
-          ref={selection}
-          className="pointer-events-none absolute inset-x-2.5 top-0 rounded-[10px] bg-glass-active"
-        />
-        {some.map((chat, i) => (
-          <Row
-            key={chat.id}
-            chat={chat}
-            shortcut={keys && i < 9 ? i + 1 : undefined}
-            selected={chat.id === selected}
+        <div className="relative flex min-h-[calc(100%+1px)] flex-col gap-px pt-2 pb-2 pl-2.5">
+          <div
+            ref={selection}
+            className="pointer-events-none absolute top-0 right-0 left-2.5 rounded-[10px] bg-glass-active"
           />
-        ))}
-        {some.length < found.length && (
-          <button
-            type="button"
-            data-row="all"
-            onClick={() => setAll(true)}
-            className="relative flex h-8 shrink-0 items-center rounded-[10px] px-2.5 text-left text-[13.5px] text-muted hover:bg-glass-hover"
-          >
-            Show all
-          </button>
-        )}
-        {found.length === 0 && (
-          <div className="px-2.5 py-1.5 text-[13px] leading-[18px] text-muted">
-            {search ? "Nothing found" : "Your chats show here."}
-          </div>
-        )}
+          {some.map((chat, i) => (
+            <Row
+              key={chat.id}
+              chat={chat}
+              shortcut={keys && i < 9 ? i + 1 : undefined}
+              selected={chat.id === selected}
+            />
+          ))}
+          {some.length < found.length && (
+            <button
+              type="button"
+              data-row="all"
+              onClick={() => setAll(true)}
+              className="relative flex h-8 shrink-0 items-center rounded-[10px] px-2.5 text-left text-[13.5px] text-muted hover:bg-glass-hover"
+            >
+              Show all
+            </button>
+          )}
+          {found.length === 0 && (
+            <div className="px-2.5 py-1.5 text-[13px] leading-[18px] text-muted">
+              {search ? "Nothing found" : "Your chats show here."}
+            </div>
+          )}
+        </div>
       </div>
       <div className="p-2.5 pt-1">
         <Account active={page !== "chat"} />

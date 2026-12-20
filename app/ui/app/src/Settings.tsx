@@ -96,9 +96,7 @@ export function Settings() {
         aria-busy={resetting}
         className="mx-auto flex max-w-4xl flex-col gap-4 border-0 px-10 pt-[calc(var(--bar)+26px)] pb-12"
       >
-        <h1 className="m-0 mb-2 text-[28px] font-semibold tracking-[-0.6px]">
-          Settings
-        </h1>
+        <h1 className="m-0 mb-2 text-[28px] font-semibold">Settings</h1>
         <AccountCard />
         {o && (
           <Card>
