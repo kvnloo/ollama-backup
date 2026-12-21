@@ -26,12 +26,19 @@ runs:
       run: |
         flags=()
         if [[ "$RACE" == true ]]; then flags+=(-race); fi
-        # Include every transitive dependency, including test-only imports.
-        # The Go build IDs do not cover runtime-loaded libraries or fixtures.
+        # Hash the source trees of local dependencies, including test-only
+        # imports and fixtures. cgo build IDs can differ across clean builds.
+        go list "${flags[@]}" -deps -test -f '{{if and .Module .Module.Main}}{{.Dir}}{{end}}' \
+          ./mlx/... ./mlxrunner/... | sort -u > "$RUNNER_TEMP/mlx-dirs"
+        dirs=()
+        while IFS= read -r dir; do dirs+=("$dir"); done < "$RUNNER_TEMP/mlx-dirs"
+        test "${#dirs[@]}" -gt 0
         {
-          go list "${flags[@]}" -deps -test -export -f '{{.ImportPath}} {{.BuildID}}' ./mlx/... ./mlxrunner/...
-          git ls-files -s -- mlx mlxrunner go.mod go.sum .github/actions/test-macos .github/scripts/prepare_mlx_darwin.sh
+          git ls-files -z -- "${dirs[@]}" go.mod go.sum .github/actions/test-macos .github/scripts/prepare_mlx_darwin.sh \
+            | xargs -0 openssl dgst -sha256
           openssl dgst -sha256 build/lib/ollama/mlx_metal_v*/*
+          go env GOVERSION GOOS GOARCH GOEXPERIMENT CGO_ENABLED GOFLAGS
+          xcrun clang --version
           sw_vers -buildVersion
           sysctl -n machdep.cpu.brand_string
           echo "$ImageVersion $RACE"
