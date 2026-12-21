@@ -27,22 +27,9 @@ runs:
         GORACE: atexit_sleep_ms=0
         OLLAMA_TEST_REQUIRE_MLX: ${{ runner.os == 'macOS' && '1' || '' }}
       run: |
-        flags=()
-        bench=()
         if [[ "$RACE" == true ]]; then
-          flags+=(-race)
+          time go test -race -count=1 ./...
         else
-          bench+=(-args -test.bench=. -test.benchtime=1x)
+          # Passing benchmark flags to each binary keeps packages parallel.
+          time go test -count=1 ./... -args -test.bench=. -test.benchtime=1x
         fi
-        echo "Fresh suite"
-        events="$RUNNER_TEMP/go-test.json"
-        status=0
-        time go test -count=1 -json "${flags[@]}" ./... "${bench[@]}" > "$events" || status=$?
-        if (( status != 0 )); then
-          jq -r 'select(.Action == "fail") | [.Package,.Test] | @tsv' "$events"
-          jq -r 'select(.Action == "output") | .Output' "$events" | grep -B 8 -A 12 -E '(^FAIL|--- FAIL|panic:|fatal error:)' || true
-          exit "$status"
-        fi
-        jq -r 'select((.Test == null and (.Action == "start" or .Action == "pass")) or (.Action == "pass" and .Elapsed >= 0.03) or (.Action == "output" and (.Output | startswith("Benchmark")) and (.Output | contains("ns/op")))) | ["PROFILE", .Time, .Package, .Action, .Elapsed, .Test, (if .Action == "output" then .Output else "" end)] | @tsv' "$events"
-        echo "Build, link and start the same packages without running test cases"
-        time go test -count=1 "${flags[@]}" -run '^$' ./...

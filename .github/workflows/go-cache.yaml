@@ -1,11 +1,8 @@
-name: Run fresh Go tests and warm caches
+name: Warm Go build caches
 
 # Pull requests can restore caches from main, but not from other PRs.
 # Populate the same keys as test.yaml when the toolchain or modules change.
 on:
-  # Exercise every suite from scratch daily, including unchanged code.
-  schedule:
-    - cron: '27 6 * * *'
   push:
     branches: [main]
     paths:
@@ -46,8 +43,7 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
-          cache-dependency-path: |
-            ${{ matrix.dependencies }}
+          cache-dependency-path: ${{ matrix.dependencies }}
       - uses: actions/setup-node@v4
         with:
           node-version: '20'

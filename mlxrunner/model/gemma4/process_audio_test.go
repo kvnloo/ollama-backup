@@ -63,6 +63,7 @@ func TestMelSpectrogramGolden(t *testing.T) {
 }
 
 func TestProcessAudioTokenCounts(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name    string
 		samples int
@@ -77,6 +78,7 @@ func TestProcessAudioTokenCounts(t *testing.T) {
 	}
 	for _, tt := range cases {
 		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
 			chunks, err := processAudio(wavPCM16(tt.samples))
 			if err != nil {
 				t.Fatal(err)

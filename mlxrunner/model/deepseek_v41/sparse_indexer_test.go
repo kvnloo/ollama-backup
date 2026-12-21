@@ -131,20 +131,26 @@ func TestSparseIndexerRowBlocksMatchOneBlock(t *testing.T) {
 		later := *source
 		later.CandidateSource = false
 		later.UsesCandidates = true
+		// Release the large score tensors as each graph is evaluated. Both
+		// block sizes compare against the same full-length reference.
+		selectRows := func(rows int) (selected, candidates, filtered []int32) {
+			out := mlx.ScopedEval(func() []*mlx.Array {
+				sel, mask := source.selectKeysInRows(x, queryLow, keys, nil, start, 1, frequencies, rows)
+				next, _ := later.selectKeysInRows(x, queryLow, keys, mask, start, 1, frequencies, rows)
+				return []*mlx.Array{sel, mask.AsType(mlx.DTypeInt32), next}
+			})
+			return out[0].Ints(), out[1].Ints(), out[2].Ints()
+		}
+		wholeSel, wholeMask, wholeLater := selectRows(length)
 		for _, rows := range []int{256, 100} {
-			wholeSel, wholeMask := source.selectKeysInRows(x, queryLow, keys, nil, start, 1, frequencies, length)
-			blockSel, blockMask := source.selectKeysInRows(x, queryLow, keys, nil, start, 1, frequencies, rows)
-			wholeLater, _ := later.selectKeysInRows(x, queryLow, keys, wholeMask, start, 1, frequencies, length)
-			blockLater, _ := later.selectKeysInRows(x, queryLow, keys, blockMask, start, 1, frequencies, rows)
-			wm, bm := wholeMask.AsType(mlx.DTypeInt32), blockMask.AsType(mlx.DTypeInt32)
-			mlx.Eval(wholeSel, blockSel, wm, bm, wholeLater, blockLater)
-			if !slices.Equal(wholeSel.Ints(), blockSel.Ints()) {
+			blockSel, blockMask, blockLater := selectRows(rows)
+			if !slices.Equal(wholeSel, blockSel) {
 				t.Fatalf("%d-row blocks select differently from one block", rows)
 			}
-			if !slices.Equal(wm.Ints(), bm.Ints()) {
+			if !slices.Equal(wholeMask, blockMask) {
 				t.Fatalf("%d-row blocks keep different candidate blocks", rows)
 			}
-			if !slices.Equal(wholeLater.Ints(), blockLater.Ints()) {
+			if !slices.Equal(wholeLater, blockLater) {
 				t.Fatalf("%d-row blocks select differently under candidates", rows)
 			}
 		}

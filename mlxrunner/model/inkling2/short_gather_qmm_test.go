@@ -22,10 +22,17 @@ func shortGatherRuns(mode string, rows int, perRoute bool, architecture string) 
 // without NaN encodings for an expert bank of either format, hashed on the
 // device from one seed so Inkling-sized banks stay cheap under -race.
 func shortGatherBank(random *rand.Rand, mode string, experts, channels, width int) (weight, scales *mlx.Array) {
-	perWord, group, base, span, keep := 8, 16, uint32(40), uint32(24), ^uint32(0)
 	if mode == "mxfp8" {
+		return packedTestBank(random, false, experts, channels, width, 120, 12)
+	}
+	return packedTestBank(random, true, experts, channels, width, 40, 24)
+}
+
+func packedTestBank(random *rand.Rand, nvfp4 bool, experts, channels, width int, base, span uint32) (weight, scales *mlx.Array) {
+	perWord, group, keep := 8, 16, ^uint32(0)
+	if !nvfp4 {
 		// Clear one exponent bit of each E4M3 byte so none is NaN.
-		perWord, group, base, span, keep = 4, 32, 120, 12, ^uint32(0x40404040)
+		perWord, group, keep = 4, 32, ^uint32(0x40404040)
 	}
 	seed := random.Uint32()
 	words := hashedWords(seed, experts*channels*width/perWord).BitwiseAnd(uint32Scalar(keep))

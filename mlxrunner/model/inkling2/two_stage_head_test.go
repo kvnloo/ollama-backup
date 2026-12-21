@@ -16,30 +16,35 @@ import (
 // topKIDs returns the k largest entries of values, highest first with ties
 // to the lower index: the order top-k sampling draws in.
 func topKIDs(values []float32, k int) []int {
-	ids := make([]int, len(values))
-	for i := range ids {
-		ids[i] = i
-	}
-	sort.Slice(ids, func(a, b int) bool {
-		if values[ids[a]] != values[ids[b]] {
-			return values[ids[a]] > values[ids[b]]
+	// Scan in index order and insert after equal scores. Only the best k
+	// need sorting, even for a full vocabulary.
+	ids := make([]int, 0, k)
+	for i, v := range values {
+		if len(ids) == k && v <= values[ids[k-1]] {
+			continue
 		}
-		return ids[a] < ids[b]
-	})
-	return ids[:k]
+		at := sort.Search(len(ids), func(j int) bool { return values[ids[j]] < v })
+		if len(ids) < k {
+			ids = append(ids, 0)
+		}
+		copy(ids[at+1:], ids[at:])
+		ids[at] = i
+	}
+	return ids
 }
 
 // tiedRows returns random BF16 head rows where every 64th row repeats the one
 // before it, so some logits tie exactly.
 func tiedRows(rng *rand.Rand, scale float64, vocab, width int) *mlx.Array {
-	data := make([]float32, vocab*width)
-	for i := range data {
-		data[i] = float32(rng.NormFloat64() * scale)
+	weight := draftTestValues(rng, scale, vocab, width)
+	rows := make([]int32, vocab)
+	for i := range rows {
+		rows[i] = int32(i)
 	}
 	for r := 64; r < vocab; r += 64 {
-		copy(data[r*width:(r+1)*width], data[(r-1)*width:r*width])
+		rows[r]--
 	}
-	return mlx.FromValues(data, vocab, width).AsType(mlx.DTypeBFloat16)
+	return mlx.Take(weight, mlx.FromValues(rows, vocab), 0)
 }
 
 // newTwoStageTestModel returns a target model holding only its heads: weight

@@ -93,20 +93,7 @@ func TestTopKValues(t *testing.T) {
 				gotValues, gotIndices := values.Floats(), indices.Ints()
 				row := x.AsType(mlx.DTypeFloat32).Floats()
 				for r := range c.rows {
-					order := make([]int, c.n)
-					for i := range order {
-						order[i] = i
-					}
-					slices.SortStableFunc(order, func(i, j int) int {
-						vi, vj := row[r*c.n+i], row[r*c.n+j]
-						if vi != vj {
-							if vi > vj {
-								return -1
-							}
-							return 1
-						}
-						return i - j
-					})
+					order := topKIDs(row[r*c.n:(r+1)*c.n], c.k)
 					for j := range c.k {
 						wi := order[j]
 						if gi := gotIndices[r*c.k+j]; gi != int32(wi) || gotValues[r*c.k+j] != row[r*c.n+wi] {

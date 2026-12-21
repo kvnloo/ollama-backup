@@ -173,7 +173,12 @@ func runIndexedBlockAttentionParity(t *mlxthreadtest.T, tc indexedBlockAttention
 	}
 
 	got32 := got.AsType(DTypeFloat32)
-	want32 := indexedBlockScaledDotProductAttentionGraphChunked(q, k, v, blocks, queryEnds, blockSize, scale).AsType(DTypeFloat32)
+	// Drop handles to the gathered keys and values before evaluating the
+	// reference so MLX can free each chunk as it finishes.
+	want32 := ScopedArrays(func() []*Array {
+		want := indexedBlockScaledDotProductAttentionGraphChunked(q, k, v, blocks, queryEnds, blockSize, scale)
+		return []*Array{want.AsType(DTypeFloat32)}
+	})[0]
 	Eval(got32, want32)
 	gotValues, wantValues := got32.Floats(), want32.Floats()
 	if len(gotValues) != len(wantValues) {

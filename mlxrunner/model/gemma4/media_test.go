@@ -287,15 +287,19 @@ func TestPrepareMediaExpansion(t *testing.T) {
 }
 
 func TestPrepareMediaDynamicImages(t *testing.T) {
+	t.Parallel()
+	// Only the dimensions matter here. Use a single channel for the large
+	// document so the fixture doesn't have to encode or drop an alpha plane.
 	var small, document bytes.Buffer
 	if err := png.Encode(&small, image.NewRGBA(image.Rect(0, 0, 320, 240))); err != nil {
 		t.Fatal(err)
 	}
-	if err := png.Encode(&document, image.NewRGBA(image.Rect(0, 0, 1800, 1400))); err != nil {
+	if err := png.Encode(&document, image.NewGray(image.Rect(0, 0, 1800, 1400))); err != nil {
 		t.Fatal(err)
 	}
 	for _, kind := range []string{"gemma4_vision", "gemma4_unified_vision"} {
 		t.Run(kind, func(t *testing.T) {
+			t.Parallel()
 			// Old fixed-budget metadata must not pin either image to 280.
 			mm, err := parseMultimodalConfig([]byte(`{
 				"vision_soft_tokens_per_image":280,

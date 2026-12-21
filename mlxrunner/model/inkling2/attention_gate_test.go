@@ -80,15 +80,7 @@ func TestGatedShortAttentionMatchesStockGate(t *testing.T) {
 		const heads, width, distances, rows = gateTestHeads, gateTestWidth, 1024, 2
 		rng := rand.New(rand.NewPCG(7, 23))
 		normal := func(scale float64, dtype mlx.DType, shape ...int) *mlx.Array {
-			n := 1
-			for _, d := range shape {
-				n *= d
-			}
-			data := make([]float32, n)
-			for i := range data {
-				data[i] = float32(rng.NormFloat64() * scale)
-			}
-			return mlx.FromValues(data, shape...).AsType(dtype)
+			return normalTestValues(rng, scale, shape...).AsType(dtype)
 		}
 		bf16 := mlx.DTypeBFloat16
 		kv := func(shape ...int) *mlx.Array { return normal(1, bf16, shape...) }
@@ -187,15 +179,7 @@ func TestRelativeSDPABlockMatchesDecodeAcrossThreshold(t *testing.T) {
 		const queries, prefix = 4, 1021
 		rng := rand.New(rand.NewPCG(3, 5))
 		normal := func(dtype mlx.DType, shape ...int) *mlx.Array {
-			n := 1
-			for _, d := range shape {
-				n *= d
-			}
-			data := make([]float32, n)
-			for i := range data {
-				data[i] = float32(rng.NormFloat64())
-			}
-			return mlx.FromValues(data, shape...).AsType(dtype)
+			return normalTestValues(rng, 1, shape...).AsType(dtype)
 		}
 		bf16 := mlx.DTypeBFloat16
 		scale := float32(1 / math.Sqrt(gateTestWidth))
@@ -259,15 +243,7 @@ func TestGatedShortAttentionSingleRequestMatchesStockGate(t *testing.T) {
 		const heads, width, distances = gateTestHeads, gateTestWidth, 1024
 		rng := rand.New(rand.NewPCG(7, 23))
 		normal := func(scale float64, dtype mlx.DType, shape ...int) *mlx.Array {
-			n := 1
-			for _, d := range shape {
-				n *= d
-			}
-			data := make([]float32, n)
-			for i := range data {
-				data[i] = float32(rng.NormFloat64() * scale)
-			}
-			return mlx.FromValues(data, shape...).AsType(dtype)
+			return normalTestValues(rng, scale, shape...).AsType(dtype)
 		}
 		bf16 := mlx.DTypeBFloat16
 		kv := func(shape ...int) *mlx.Array { return normal(1, bf16, shape...) }

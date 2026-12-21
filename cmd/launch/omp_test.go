@@ -158,17 +158,19 @@ func TestOMPRun_WebSearchPluginLifecycle(t *testing.T) {
 		t.Setenv("OLLAMA_HOST", srv.URL)
 	}
 
+	// The executable is read-only. Keep each profile and call log private.
+	bin := t.TempDir()
+	seedOMPHelperBinary(t, bin)
 	setup := func(t *testing.T, pluginList string, cloudDisabled bool) (string, *OMP) {
 		t.Helper()
 		tmpDir := t.TempDir()
 		setOMPTestHome(t, tmpDir)
-		t.Setenv("PATH", tmpDir)
+		t.Setenv("PATH", bin)
 		t.Setenv("OLLAMA_LAUNCH_OMP_TEST_HELPER", "1")
 		t.Setenv("OLLAMA_LAUNCH_OMP_TEST_PLUGIN_LIST", pluginList)
 		logPath := filepath.Join(tmpDir, "omp.log")
 		t.Setenv("OLLAMA_LAUNCH_OMP_TEST_LOG", logPath)
 		setCloudStatus(t, cloudDisabled)
-		seedOMPHelperBinary(t, tmpDir)
 		return logPath, &OMP{}
 	}
 

@@ -66,6 +66,7 @@ func TestPrepareAudioMedia(t *testing.T) {
 }
 
 func TestPrepareAudioMediaChunks(t *testing.T) {
+	t.Parallel()
 	m := newAudioTestModel()
 
 	// 61 s: three chunks of at most 30 s, one soft-token run each, back to

@@ -1810,6 +1810,7 @@ func TestHyperlink(t *testing.T) {
 }
 
 func TestIntegration_InstallHint(t *testing.T) {
+	stubDesktopInstallChecks(t)
 	tests := []struct {
 		name      string
 		input     string
@@ -2089,6 +2090,7 @@ func TestBuildModelList_Descriptions(t *testing.T) {
 }
 
 func TestIntegration_Editor(t *testing.T) {
+	stubDesktopInstallChecks(t)
 	tests := []struct {
 		name string
 		want bool
@@ -2117,6 +2119,7 @@ func TestIntegration_Editor(t *testing.T) {
 }
 
 func TestIntegration_AutoInstallable(t *testing.T) {
+	stubDesktopInstallChecks(t)
 	tests := []struct {
 		name string
 		want bool

@@ -19,6 +19,11 @@ func leverUniform(seed uint64, dims ...int) *mlx.Array {
 		size *= d
 	}
 	r := rand.New(rand.NewPCG(seed, seed))
+	if size >= 1<<16 && mlx.GPUIsAvailable() {
+		return mlx.ScopedArrays(func() []*mlx.Array {
+			return []*mlx.Array{uniformTestValues(r, size).Reshape(dims...)}
+		})[0]
+	}
 	values := make([]float32, size)
 	for i := range values {
 		values[i] = r.Float32()

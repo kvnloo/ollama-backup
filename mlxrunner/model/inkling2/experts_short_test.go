@@ -12,25 +12,14 @@ import (
 // shortExpertBank returns an Inkling-shaped NVFP4 or MXFP8 bank of random
 // weights without NaN encodings.
 func shortExpertBank(random *rand.Rand, nvfp4 bool, experts, outputs, width int) expertBank {
-	perWord, group, scale := 4, 32, func() uint8 { return uint8(118 + random.IntN(6)) }
+	base, span := uint32(118), uint32(6)
 	if nvfp4 {
-		perWord, group, scale = 8, 16, func() uint8 { return uint8(48 + random.IntN(16)) }
+		base, span = 48, 16
 	}
-	words := make([]uint32, experts*outputs*width/perWord)
-	for i := range words {
-		words[i] = random.Uint32()
-		if !nvfp4 {
-			// Clear one exponent bit of each E4M3 byte so none is NaN.
-			words[i] &^= 0x40404040
-		}
-	}
-	blocks := make([]uint8, experts*outputs*width/group)
-	for i := range blocks {
-		blocks[i] = scale()
-	}
+	words, scales := packedTestBank(random, nvfp4, experts, outputs, width, base, span)
 	bank := expertBank{
-		Weight:      mlx.FromValues(words, experts, outputs, width/perWord),
-		BlockScales: mlx.FromValues(blocks, experts, outputs, width/group),
+		Weight:      words,
+		BlockScales: scales,
 	}
 	if nvfp4 {
 		maxima := make([]float32, experts)

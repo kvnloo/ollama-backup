@@ -16,15 +16,37 @@ import (
 )
 
 func draftTestValues(rng *rand.Rand, scale float64, shape ...int) *mlx.Array {
+	return normalTestValues(rng, scale, shape...).AsType(mlx.DTypeBFloat16)
+}
+
+// Generate large fixtures on the device to avoid filling and copying
+// hundreds of MB through the race detector. Small inputs stay cheaper in Go.
+func normalTestValues(rng *rand.Rand, scale float64, shape ...int) *mlx.Array {
 	size := 1
 	for _, d := range shape {
 		size *= d
+	}
+	if size >= 1<<16 && mlx.GPUIsAvailable() {
+		// Box-Muller with a radius input in (0, 1] so log never sees zero.
+		return mlx.ScopedArrays(func() []*mlx.Array {
+			u := mlx.FromValue(float32(1)).Subtract(uniformTestValues(rng, size))
+			v := uniformTestValues(rng, size)
+			radius := mlx.MulScalar(mlx.Log(u), -2).Sqrt()
+			normal := radius.Multiply(mlx.Cos(mlx.MulScalar(v, 2*math.Pi)))
+			return []*mlx.Array{mlx.MulScalar(normal, float32(scale)).Reshape(shape...)}
+		})[0]
 	}
 	data := make([]float32, size)
 	for i := range data {
 		data[i] = float32(rng.NormFloat64() * scale)
 	}
-	return mlx.FromValues(data, shape...).AsType(mlx.DTypeBFloat16)
+	return mlx.FromValues(data, shape...)
+}
+
+// Use 24 bits so every value is representable in float32 and less than 1.
+func uniformTestValues(rng *rand.Rand, n int) *mlx.Array {
+	bits := hashedWords(rng.Uint32(), n).RightShift(uint32Scalar(8))
+	return mlx.MulScalar(bits.AsType(mlx.DTypeFloat32), 1.0/(1<<24))
 }
 
 func requireDrift(t *mlxtest.T, name string, got, want *mlx.Array, maxRelativeL2 float64) {

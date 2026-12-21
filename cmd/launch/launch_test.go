@@ -453,6 +453,7 @@ func TestDefaultLaunchPolicy(t *testing.T) {
 }
 
 func TestBuildLauncherState_ManagedSingleIntegrationUsesCurrentModel(t *testing.T) {
+	stubDesktopInstallChecks(t)
 	tmpDir := t.TempDir()
 	setLaunchTestHome(t, tmpDir)
 
@@ -488,6 +489,7 @@ func TestBuildLauncherState_ManagedSingleIntegrationUsesCurrentModel(t *testing.
 }
 
 func TestBuildLauncherState_DeprecatedSavedModelIsUsable(t *testing.T) {
+	stubDesktopInstallChecks(t)
 	tmpDir := t.TempDir()
 	setLaunchTestHome(t, tmpDir)
 
@@ -586,6 +588,7 @@ func TestLoadSelectableModelsFiltersDeprecatedModels(t *testing.T) {
 }
 
 func TestBuildLauncherState_ManagedSingleIntegrationShowsSavedModelWhenLiveConfigMissing(t *testing.T) {
+	stubDesktopInstallChecks(t)
 	tmpDir := t.TempDir()
 	setLaunchTestHome(t, tmpDir)
 
@@ -1824,6 +1827,7 @@ func TestLaunchIntegration_ManagedSingleIntegrationHeadlessAllowsNonInteractiveO
 }
 
 func TestBuildLauncherState_InstalledAndCloudDisabled(t *testing.T) {
+	stubDesktopInstallChecks(t)
 	tmpDir := t.TempDir()
 	setLaunchTestHome(t, tmpDir)
 
@@ -1882,6 +1886,7 @@ func TestBuildLauncherState_InstalledAndCloudDisabled(t *testing.T) {
 }
 
 func TestBuildLauncherState_MigratesLegacyOpenclawAliasConfig(t *testing.T) {
+	stubDesktopInstallChecks(t)
 	tmpDir := t.TempDir()
 	setLaunchTestHome(t, tmpDir)
 
@@ -1932,6 +1937,7 @@ func TestBuildLauncherState_MigratesLegacyOpenclawAliasConfig(t *testing.T) {
 }
 
 func TestBuildLauncherState_ToleratesInventoryFailure(t *testing.T) {
+	stubDesktopInstallChecks(t)
 	tmpDir := t.TempDir()
 	setLaunchTestHome(t, tmpDir)
 
@@ -1976,6 +1982,7 @@ func TestBuildLauncherState_ToleratesInventoryFailure(t *testing.T) {
 }
 
 func TestBuildLauncherState_UsesTagsInventoryWithoutShow(t *testing.T) {
+	stubDesktopInstallChecks(t)
 	tmpDir := t.TempDir()
 	setLaunchTestHome(t, tmpDir)
 

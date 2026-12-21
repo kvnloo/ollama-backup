@@ -18,6 +18,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/ollama/ollama/api"
@@ -594,52 +595,44 @@ func TestBenchmarkModel_ServerError(t *testing.T) {
 	}
 }
 
+// Only chat stalls. Keep network I/O out of the virtual clock so the real
+// request deadline can expire without a wall-clock sleep.
+type stalledChatTransport struct{}
+
+func (stalledChatTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	if r.Body != nil {
+		defer r.Body.Close()
+	}
+	if r.URL.Path == "/api/chat" {
+		<-r.Context().Done()
+		return nil, r.Context().Err()
+	}
+	return &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     http.Header{"Content-Type": {"application/json"}},
+		Body:       io.NopCloser(strings.NewReader(`{"done":true}`)),
+	}, nil
+}
+
 func TestBenchmarkModel_Timeout(t *testing.T) {
-	fOpt := createTestFlagOptions()
-	shortTimeout := 1
-	fOpt.timeout = &shortTimeout
-
-	release := make(chan struct{})
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/api/generate" {
-			writeJSON(w, api.GenerateResponse{Done: true})
-			return
-		}
-		if r.URL.Path == "/api/show" || r.URL.Path == "/api/ps" {
-			w.Header().Set("Content-Type", "application/json")
-			json.NewEncoder(w).Encode(map[string]any{})
-			return
-		}
-		// Hold the reply past the client's timeout.
-		<-release
-
-		w.Header().Set("Content-Type", "application/json")
-		writeJSON(w, api.ChatResponse{
-			Model:   "test-model",
-			Message: api.Message{Role: "assistant", Content: "test response"},
-			Done:    true,
-			Metrics: api.Metrics{
-				PromptEvalCount:    10,
-				PromptEvalDuration: 100 * time.Millisecond,
-				EvalCount:          50,
-				EvalDuration:       500 * time.Millisecond,
-				TotalDuration:      600 * time.Millisecond,
-				LoadDuration:       50 * time.Millisecond,
-			},
-		})
-	}))
-	defer server.Close()
-	defer close(release)
-
-	t.Setenv("OLLAMA_HOST", server.URL)
+	opts := createTestFlagOptions()
+	opts.timeout = testIntPtr(1)
+	t.Setenv("OLLAMA_HOST", "http://example.test")
+	client := http.DefaultClient
+	http.DefaultClient = &http.Client{Transport: stalledChatTransport{}}
+	t.Cleanup(func() { http.DefaultClient = client })
 
 	output := captureOutput(func() {
-		err := BenchmarkModel(fOpt)
-		if err == nil {
-			t.Error("Expected timeout to be returned")
-		}
+		synctest.Test(t, func(t *testing.T) {
+			start := time.Now()
+			if err := BenchmarkModel(opts); err == nil {
+				t.Error("expected timeout to be returned")
+			}
+			if elapsed := time.Since(start); elapsed != time.Second {
+				t.Errorf("request timed out after %s, want 1s", elapsed)
+			}
+		})
 	})
-
 	if !strings.Contains(output, "ERROR: Request timed out") {
 		t.Errorf("Expected timeout error message, got: %s", output)
 	}
