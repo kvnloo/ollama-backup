@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"unicode/utf16"
@@ -985,6 +986,21 @@ func TestCreateRequestDraftFileGlob(t *testing.T) {
 	if diff := cmp.Diff(want, req.DraftFiles); diff != "" {
 		t.Errorf("draft files mismatch (-want +got):\n%s", diff)
 	}
+}
+
+func TestFileDigestMapForPathsLiteralQuestionMark(t *testing.T) {
+	// A resolved path can contain a literal question mark in a Unix file
+	// name or in the Windows extended-length volume prefix.
+	dir := t.TempDir()
+	path := filepath.Join(dir, "model?.gguf")
+	if runtime.GOOS == "windows" {
+		path = `\\?\` + filepath.Join(dir, "model.gguf")
+	}
+	data := []byte("model")
+	require.NoError(t, os.WriteFile(path, data, 0o600))
+	got, err := fileDigestMapForPaths([]string{path})
+	require.NoError(t, err)
+	require.Equal(t, map[string]string{path: fmt.Sprintf("sha256:%x", sha256.Sum256(data))}, got)
 }
 
 func TestCreateRequestFileGlobNoMatchUsesModelName(t *testing.T) {

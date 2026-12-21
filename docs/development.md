@@ -175,6 +175,19 @@ Run the Go tests from the repository root.
 go test ./...
 ```
 
+Linux and Windows PR jobs reuse successful results per Go package. A source
+change reruns the package and its dependents, including test-only imports.
+Editing a test reruns its package. Changes to shared inputs such as test
+fixtures, module pins or native headers trigger a full run. The logs link to
+the original runs. All packages run fresh nightly on `main`.
+
+To run the full suite locally with fresh results and one iteration of every
+benchmark, use the same flags as CI.
+
+```shell
+go test -count=1 ./... -args '-test.bench=.' '-test.benchtime=1x'
+```
+
 On macOS, pull requests can reuse a passing run of `./mlx/...` and
 `./mlxrunner/...` when their sources, dependencies, fixtures, native libraries
 and toolchain match. The log links to that run. The regular job runs all other
