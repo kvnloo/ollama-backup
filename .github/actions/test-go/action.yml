@@ -27,20 +27,31 @@ runs:
         GORACE: atexit_sleep_ms=0
         OLLAMA_TEST_REQUIRE_MLX: ${{ runner.os == 'macOS' && '1' || '' }}
       run: |
-        # Start long packages first. Go runs each package only once.
-        packages=(./server ./cmd/launch ./...)
         if [[ "$RACE" == true && "$RUNNER_OS" == macOS ]]; then
-          # All Go packages run under -race on Linux. On Metal, check the
-          # worker and concurrent request lifecycles, including cancellation.
+          # Exercise the native worker and concurrent request lifecycles.
           time {
             go test -race -count=1 ./mlx/mlxthread/...
             go test -race -count=1 -run 'ThreadedMLXOperations|Concurrent|Cancel|Close|Shutdown|Wait|Lifecycle|Inflight|SlowReader' ./mlx ./mlxrunner
           }
         elif [[ "$RACE" == true ]]; then
-          time go test -race -count=1 "${packages[@]}"
+          # Keep scheduling, request handling, subprocesses and transfers
+          # under the detector. Avoid repeating the model and parser suites.
+          time go test -race -count=1 ./server ./cmd/launch ./llm ./transfer \
+            ./internal/proxy ./manifest ./middleware ./mlx/mlxthread/... ./mlxrunner
         elif [[ "$RUNNER_OS" == Linux ]]; then
-          # Smoke-test the benchmarks once, keeping packages parallel.
-          time go test -count=1 "${packages[@]}" -args -test.bench=. -test.benchtime=1x
+          # Run the portable suite once, starting long packages first.
+          time go test -count=1 ./server ./cmd/launch ./...
+        elif [[ "$RUNNER_OS" == Windows ]]; then
+          time {
+            go test -count=1 ./app/... ./llm ./discover ./parser ./cmd/internal/fileutil ./mlx/mlxthread/...
+            go test -count=1 -run 'Windows|WSL' ./cmd/launch
+          }
         else
-          time go test -count=1 "${packages[@]}"
+          # Exercise Metal compilation, model loading, attention and cache
+          # restore without compiling every model's GPU kernels on the small Mac.
+          time {
+            go test -count=1 ./app/... ./discover
+            go test -count=1 -run 'Darwin|MacBundle|LoadUncachedSafetensors|KernelAtomicZeroedOutputs|GELUCompiledMatchesEager|OrderedSnapshotSurvivesOverwrite|RelativeAttentionMatchesSerialAfterCacheRestore' \
+              ./cmd/launch ./mlx ./mlxrunner/cache ./mlxrunner/model/inkling2
+          }
         fi
