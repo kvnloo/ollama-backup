@@ -460,7 +460,7 @@ jobs:
         if: always()
         # -bench makes go test serialize all packages after the last build.
         # Pass the smoke run to the test binaries so packages can overlap.
-        run: go test -count=1 ./... -args -test.bench=. -test.benchtime=1x
+        run: go test -count=1 ./... -args '-test.bench=.' '-test.benchtime=1x'
 
       - name: go test app with live updater tag
         if: ${{ needs.changes.outputs.app_changed == 'True' && contains(fromJSON('["macos-latest","windows-latest"]'), matrix.os) }}
