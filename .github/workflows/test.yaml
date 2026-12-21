@@ -451,11 +451,12 @@ jobs:
         if: ${{ startsWith(matrix.os, 'ubuntu') }}
         run: git diff --exit-code -- app/ui/app/codegen/gotypes.gen.ts
 
+      # Keep test diagnostics after setup failures, but release superseded runs.
       - name: go test on macOS
-        if: always() && runner.os == 'macOS'
+        if: ${{ !cancelled() && runner.os == 'macOS' }}
         uses: ./.github/actions/test-macos
       - name: go test
-        if: always() && runner.os != 'macOS'
+        if: ${{ !cancelled() && runner.os != 'macOS' }}
         # -bench makes go test serialize all packages after the last build.
         # Pass the smoke run to the test binaries so packages can overlap.
         run: go test -count=1 ./... -args '-test.bench=.' '-test.benchtime=1x'

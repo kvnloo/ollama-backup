@@ -71,7 +71,8 @@ runs:
         if [[ "$REUSE_MLX" == true && -s "$RUNNER_TEMP/mlx-passed" ]]; then
           echo "Reusing MLX tests from $(cat "$RUNNER_TEMP/mlx-passed")"
           go list "${flags[@]}" ./mlx/... ./mlxrunner/... > "$RUNNER_TEMP/mlx-packages"
-          other=$(go list "${flags[@]}" ./... | grep -Fvx -f "$RUNNER_TEMP/mlx-packages")
+          # Start the two longest remaining packages early. go list deduplicates them.
+          other=$(go list "${flags[@]}" ./server ./cmd/launch ./... | grep -Fvx -f "$RUNNER_TEMP/mlx-packages")
           read -ra packages <<< "${other//$'\n'/ }"
         else
           REUSE_MLX=false
