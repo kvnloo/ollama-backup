@@ -124,8 +124,11 @@ func TestOMPRun_WebSearchPluginLifecycle(t *testing.T) {
 			t.Fatal(err)
 		}
 		dst := filepath.Join(dir, ompExecutableNames()[0])
-		if err := os.Link(src, dst); err == nil {
-			return
+		// Windows cannot unlink a hard link to the running test executable.
+		if runtime.GOOS != "windows" {
+			if err := os.Link(src, dst); err == nil {
+				return
+			}
 		}
 		// The binary and the test directory may be on different volumes.
 		data, err := os.ReadFile(src)

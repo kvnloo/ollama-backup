@@ -785,8 +785,13 @@ func TestCodexAppManagedAuthLifecycle(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if got := info.Mode().Perm(); got != 0o600 {
-			t.Fatalf("auth mode = %o, want 600", got)
+		wantMode := os.FileMode(0o600)
+		if runtime.GOOS == "windows" {
+			// Windows reports the read-only attribute, not Unix permission bits.
+			wantMode = 0o666
+		}
+		if got := info.Mode().Perm(); got != wantMode {
+			t.Fatalf("auth mode = %o, want %o", got, wantMode)
 		}
 
 		if err := restoreCodexAppProfile(); err != nil {

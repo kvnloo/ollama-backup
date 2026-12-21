@@ -13,4 +13,6 @@ llama/build-info.cpp linguist-generated
 
 * text=auto
 *.go text eol=lf
-model/renderers/testdata/inkling2_chat_template.jinja text eol=lf
+# Publisher templates are compared byte for byte, including on Windows.
+model/renderers/testdata/*.jinja text eol=lf
+model/renderers/testdata/*.jinja2 text eol=lf

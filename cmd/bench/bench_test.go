@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"crypto/rand"
 	"encoding/csv"
@@ -11,6 +12,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -117,7 +119,35 @@ func mockPromptEvalCount(req api.ChatRequest) int {
 	return tokens + 25
 }
 
+// A loopback request can finish in one clock tick on Windows. The benchmark
+// rejects zero-duration samples, so let the clock advance before a chat reply.
+func waitForMockChatTick() {
+	if runtime.GOOS == "windows" {
+		start := time.Now()
+		for time.Since(start) == 0 {
+			time.Sleep(time.Millisecond)
+		}
+	}
+}
+
+func writeMockOpenAIChat(w http.ResponseWriter, events ...string) {
+	w.Header().Set("Content-Type", "text/event-stream")
+	waitForMockChatTick()
+	for _, event := range events {
+		fmt.Fprintf(w, "data: %s\n\n", event)
+	}
+	// The client measures generation from the first token to [DONE].
+	if runtime.GOOS == "windows" {
+		w.(http.Flusher).Flush()
+		time.Sleep(20 * time.Millisecond)
+	}
+	fmt.Fprintln(w, "data: [DONE]")
+}
+
 func writeJSON(w http.ResponseWriter, v any) {
+	if _, ok := v.(api.ChatResponse); ok {
+		waitForMockChatTick()
+	}
 	jsonData, err := json.Marshal(v)
 	if err != nil {
 		return
@@ -244,8 +274,7 @@ func TestBenchmarkOpenAISerialKeepAlive(t *testing.T) {
 		if body.KeepAlive == nil || *body.KeepAlive != want {
 			t.Errorf("keep_alive=%v, want %v", body.KeepAlive, want)
 		}
-		w.Header().Set("Content-Type", "text/event-stream")
-		fmt.Fprintln(w, "data: {\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":50}}\n\ndata: [DONE]")
+		writeMockOpenAIChat(w, `{"usage":{"prompt_tokens":10,"completion_tokens":50}}`)
 	}))
 	t.Cleanup(server.Close)
 	opts := createTestFlagOptions()
@@ -327,7 +356,7 @@ func TestBenchmarkChatConcurrency(t *testing.T) {
 						writeJSON(w, response)
 					}
 				} else {
-					fmt.Fprintln(w, "data: {\"choices\":[{\"delta\":{\"content\":\"hello\"},\"finish_reason\":\"length\"}]}\n\ndata: {\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":50}}\n\ndata: [DONE]")
+					writeMockOpenAIChat(w, `{"choices":[{"delta":{"content":"hello"},"finish_reason":"length"}]}`, `{"usage":{"prompt_tokens":10,"completion_tokens":50}}`)
 				}
 			}))
 			t.Cleanup(server.Close)
@@ -395,7 +424,7 @@ func TestBenchmarkChatWarmupPhases(t *testing.T) {
 						writeJSON(w, response)
 					}
 				} else {
-					fmt.Fprintln(w, "data: {\"choices\":[{\"delta\":{\"content\":\"hello\"}}]}\n\ndata: {\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":50}}\n\ndata: [DONE]")
+					writeMockOpenAIChat(w, `{"choices":[{"delta":{"content":"hello"}}]}`, `{"usage":{"prompt_tokens":10,"completion_tokens":50}}`)
 				}
 			}))
 			t.Cleanup(server.Close)
@@ -442,7 +471,7 @@ func TestBenchmarkChatWarmupContinuesAfterFailure(t *testing.T) {
 						writeJSON(w, response)
 					}
 				} else {
-					fmt.Fprintln(w, "data: {\"choices\":[{\"delta\":{\"content\":\"hello\"}}]}\n\ndata: {\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":50}}\n\ndata: [DONE]")
+					writeMockOpenAIChat(w, `{"choices":[{"delta":{"content":"hello"}}]}`, `{"usage":{"prompt_tokens":10,"completion_tokens":50}}`)
 				}
 			}))
 			t.Cleanup(server.Close)
@@ -2102,12 +2131,10 @@ func TestBenchmarkOpenAI(t *testing.T) {
 			t.Errorf("keep_alive = %v, want 0", got)
 		}
 
-		w.Header().Set("Content-Type", "text/event-stream")
-		fmt.Fprintln(w, `data: {"choices":[{"delta":{"content":"hello"}}]}`)
-		fmt.Fprintln(w)
-		fmt.Fprintln(w, `data: {"choices":[],"usage":{"prompt_tokens":12,"completion_tokens":50},"timings":{"prompt_n":12,"prompt_ms":24,"predicted_n":50,"predicted_ms":100}}`)
-		fmt.Fprintln(w)
-		fmt.Fprintln(w, "data: [DONE]")
+		writeMockOpenAIChat(w,
+			`{"choices":[{"delta":{"content":"hello"}}]}`,
+			`{"choices":[],"usage":{"prompt_tokens":12,"completion_tokens":50},"timings":{"prompt_n":12,"prompt_ms":24,"predicted_n":50,"predicted_ms":100}}`,
+		)
 	}))
 	defer server.Close()
 
@@ -2132,12 +2159,10 @@ func TestBenchmarkOpenAIMissingUsage(t *testing.T) {
 	var calls atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls.Add(1)
-		w.Header().Set("Content-Type", "text/event-stream")
-		fmt.Fprintln(w, `data: {"choices":[{"delta":{"content":"hel"}}]}`)
-		fmt.Fprintln(w)
-		fmt.Fprintln(w, `data: {"choices":[{"delta":{"content":"lo"}}]}`)
-		fmt.Fprintln(w)
-		fmt.Fprintln(w, "data: [DONE]")
+		writeMockOpenAIChat(w,
+			`{"choices":[{"delta":{"content":"hel"}}]}`,
+			`{"choices":[{"delta":{"content":"lo"}}]}`,
+		)
 	}))
 	defer server.Close()
 
@@ -2406,14 +2431,18 @@ func TestOutputFormatHeader(t *testing.T) {
 // Rows reach the output as each request finishes, so an interrupted run keeps
 // what it printed instead of leaving the output empty until the run ends.
 func TestBenchmarkChatPrintsEachRequestAsItFinishes(t *testing.T) {
-	blocked, release := make(chan struct{}), make(chan struct{})
+	firstRow := make(chan struct{})
 	var chats atomic.Int32
 	server := createMockOllamaServer(t, mockServerOptions{
 		chatResponses: defaultChatResponses(),
 		onChat: func(api.ChatRequest) {
-			if chats.Add(1) > 1 {
-				close(blocked)
-				<-release
+			if chats.Add(1) == 2 {
+				// The first row must be visible before the second request finishes.
+				select {
+				case <-firstRow:
+				case <-time.After(5 * time.Second):
+					t.Error("no row for the first request while the second was blocked")
+				}
 			}
 		},
 	})
@@ -2428,31 +2457,35 @@ func TestBenchmarkChatPrintsEachRequestAsItFinishes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer r.Close()
 	os.Stdout, os.Stderr = w, w
-	done := make(chan error, 1)
-	go func() { done <- BenchmarkModel(opts) }()
-
-	<-blocked
-	var output bytes.Buffer
-	// The first request's row must be out while the second is still blocked.
-	if err := r.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
-		t.Fatal(err)
-	}
-	buf := make([]byte, 4096)
-	for !strings.Contains(output.String(), "step=generate") {
-		n, err := r.Read(buf)
-		output.Write(buf[:n])
-		if err != nil {
-			t.Fatalf("no row for the finished request while the next one is blocked: %q (%v)", output.String(), err)
+	// Windows pipes do not support read deadlines. Drain the pipe while the
+	// benchmark runs and put the timeout on the waiting handler instead.
+	done := make(chan string, 1)
+	go func() {
+		var output strings.Builder
+		signal := sync.OnceFunc(func() { close(firstRow) })
+		scanner := bufio.NewScanner(r)
+		for scanner.Scan() {
+			line := scanner.Text()
+			output.WriteString(line)
+			output.WriteByte('\n')
+			if strings.Contains(line, "step=generate") {
+				signal()
+			}
 		}
-	}
-	close(release)
-	if err := <-done; err != nil {
+		if err := scanner.Err(); err != nil {
+			t.Errorf("read output: %v", err)
+		}
+		done <- output.String()
+	}()
+	err = BenchmarkModel(opts)
+	w.Close()
+	output := <-done
+	if err != nil {
 		t.Fatalf("benchmark failed: %v", err)
 	}
-	w.Close()
-	io.Copy(&output, r)
-	if chats.Load() != 2 || !strings.Contains(output.String(), `"type":"chat_summary"`) {
-		t.Errorf("run did not complete with a summary: %d chats, output %q", chats.Load(), output.String())
+	if chats.Load() != 2 || !strings.Contains(output, `"type":"chat_summary"`) {
+		t.Errorf("run did not complete with a summary: %d chats, output %q", chats.Load(), output)
 	}
 }
