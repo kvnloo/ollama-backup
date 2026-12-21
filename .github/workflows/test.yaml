@@ -425,16 +425,6 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '20'
-      - name: Cache MLX Darwin release payload
-        if: ${{ startsWith(matrix.os, 'macos') }}
-        uses: actions/cache@v4
-        with:
-          path: .cache/mlx-darwin-release
-          # Key on every payload input so a source-built payload survives pushes.
-          key: mlx-darwin-${{ hashFiles('MLX_VERSION', 'MLX_C_VERSION', 'cmake/local.cmake', 'cmake/apply-git-patches.cmake', 'cmake/mlx/CMakeLists.txt', 'cmake/mlx/CMakePresets.json', 'mlx/CMakeLists.txt', 'mlx/compat/**', 'mlxrunner/xgrammar/native/**') }}
-      - name: Prepare MLX Darwin release payload
-        if: ${{ startsWith(matrix.os, 'macos') }}
-        run: .github/scripts/prepare_mlx_darwin.sh
       - name: Install UI dependencies
         working-directory: ./app/ui/app
         run: npm ci
@@ -461,8 +451,11 @@ jobs:
         if: ${{ startsWith(matrix.os, 'ubuntu') }}
         run: git diff --exit-code -- app/ui/app/codegen/gotypes.gen.ts
 
+      - name: go test on macOS
+        if: always() && runner.os == 'macOS'
+        uses: ./.github/actions/test-macos
       - name: go test
-        if: always()
+        if: always() && runner.os != 'macOS'
         # -bench makes go test serialize all packages after the last build.
         # Pass the smoke run to the test binaries so packages can overlap.
         run: go test -count=1 ./... -args '-test.bench=.' '-test.benchtime=1x'
@@ -490,16 +483,6 @@ jobs:
             go.mod
             go.sum
             mlx/include/mlx/c/*.h
-      - name: Cache MLX Darwin release payload
-        if: ${{ startsWith(matrix.os, 'macos') }}
-        uses: actions/cache@v4
-        with:
-          path: .cache/mlx-darwin-release
-          # Key on every payload input so a source-built payload survives pushes.
-          key: mlx-darwin-${{ hashFiles('MLX_VERSION', 'MLX_C_VERSION', 'cmake/local.cmake', 'cmake/apply-git-patches.cmake', 'cmake/mlx/CMakeLists.txt', 'cmake/mlx/CMakePresets.json', 'mlx/CMakeLists.txt', 'mlx/compat/**', 'mlxrunner/xgrammar/native/**') }}
-      - name: Prepare MLX Darwin release payload
-        if: ${{ startsWith(matrix.os, 'macos') }}
-        run: .github/scripts/prepare_mlx_darwin.sh
       - uses: actions/setup-node@v4
         with:
           node-version: '20'
@@ -510,7 +493,13 @@ jobs:
         run: |
           npm ci
           npm run build
+      - name: go test -race on macOS
+        if: runner.os == 'macOS'
+        uses: ./.github/actions/test-macos
+        with:
+          race: 'true'
       - name: go test -race
+        if: runner.os != 'macOS'
         env:
           # Avoid a one-second sleep at exit in every test and helper process.
           GORACE: atexit_sleep_ms=0

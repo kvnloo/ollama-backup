@@ -3,6 +3,9 @@ name: Warm Go build caches
 # Pull requests can restore caches from main, but not from other PRs.
 # Populate the same keys as test.yaml when the toolchain or modules change.
 on:
+  # Exercise both Metal suites from scratch daily, including unchanged code.
+  schedule:
+    - cron: '27 6 * * *'
   push:
     branches: [main]
     paths:
@@ -10,6 +13,8 @@ on:
       - go.sum
       - 'mlx/include/mlx/c/*.h'
       - .github/workflows/go-cache.yaml
+      - '.github/actions/test-macos/**'
+      - .github/scripts/prepare_mlx_darwin.sh
 
 permissions:
   contents: read
@@ -44,17 +49,22 @@ jobs:
           go-version-file: go.mod
           cache-dependency-path: ${{ matrix.dependencies }}
       - uses: actions/setup-node@v4
-        if: steps.go.outputs.cache-hit != 'true'
+        if: runner.os == 'macOS' || steps.go.outputs.cache-hit != 'true'
         with:
           node-version: '20'
       - name: Build embedded UI
-        if: steps.go.outputs.cache-hit != 'true'
+        if: runner.os == 'macOS' || steps.go.outputs.cache-hit != 'true'
         working-directory: ./app/ui/app
         run: |
           npm ci
           npm run build
+      - name: Run full macOS suite
+        if: runner.os == 'macOS'
+        uses: ./.github/actions/test-macos
+        with:
+          race: ${{ matrix.race }}
       - name: Compile test packages
-        if: steps.go.outputs.cache-hit != 'true'
+        if: runner.os != 'macOS' && steps.go.outputs.cache-hit != 'true'
         env:
           GORACE: atexit_sleep_ms=0
         run: go test ${{ matrix.race && '-race' || '' }} -run '^$' ./...

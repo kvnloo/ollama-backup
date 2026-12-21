@@ -2,6 +2,7 @@ package mlx
 
 import (
 	"context"
+	"os"
 	"runtime"
 	"runtime/debug"
 	"sync"
@@ -27,6 +28,9 @@ func mlxTestThread(tb testing.TB) *mlxthreadtest.Thread {
 
 	thread, err := testThread()
 	if err != nil {
+		if os.Getenv("OLLAMA_TEST_REQUIRE_MLX") == "1" {
+			tb.Fatalf("MLX required: %v", err)
+		}
 		tb.Skipf("MLX not available: %v", err)
 	}
 

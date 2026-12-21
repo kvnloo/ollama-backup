@@ -1,0 +1,75 @@
+name: Test Go packages on macOS
+description: Run the Go suite and reuse passing MLX checks with identical inputs on pull requests.
+inputs:
+  race:
+    description: Run the race detector instead of benchmark smoke checks
+    default: 'false'
+
+runs:
+  using: composite
+  steps:
+    - name: Cache MLX Darwin release payload
+      uses: actions/cache@v4
+      with:
+        path: .cache/mlx-darwin-release
+        key: mlx-darwin-${{ hashFiles('MLX_VERSION', 'MLX_C_VERSION', 'cmake/local.cmake', 'cmake/apply-git-patches.cmake', 'cmake/mlx/CMakeLists.txt', 'cmake/mlx/CMakePresets.json', 'mlx/CMakeLists.txt', 'mlx/compat/**', 'mlxrunner/xgrammar/native/**') }}
+
+    - name: Prepare MLX Darwin release payload
+      shell: bash
+      run: .github/scripts/prepare_mlx_darwin.sh
+
+    - name: Identify MLX test inputs
+      id: mlx
+      shell: bash
+      env:
+        RACE: ${{ inputs.race }}
+      run: |
+        flags=()
+        if [[ "$RACE" == true ]]; then flags+=(-race); fi
+        # Include every transitive dependency, including test-only imports.
+        # The Go build IDs do not cover runtime-loaded libraries or fixtures.
+        {
+          go list "${flags[@]}" -deps -test -export -f '{{.ImportPath}} {{.BuildID}}' ./mlx/... ./mlxrunner/...
+          git ls-files -s -- mlx mlxrunner go.mod go.sum .github/actions/test-macos .github/scripts/prepare_mlx_darwin.sh
+          openssl dgst -sha256 build/lib/ollama/mlx_metal_v*/*
+          sw_vers -buildVersion
+          sysctl -n machdep.cpu.brand_string
+          echo "$ImageVersion $RACE"
+        } > "$RUNNER_TEMP/mlx-inputs"
+        echo "key=$(shasum -a 256 "$RUNNER_TEMP/mlx-inputs" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+
+    - name: Look up successful MLX run
+      uses: actions/cache@v4
+      id: result
+      with:
+        path: ${{ runner.temp }}/mlx-passed
+        key: mlx-passed-${{ steps.mlx.outputs.key }}
+
+    - name: Run Go tests
+      shell: bash
+      env:
+        RACE: ${{ inputs.race }}
+        REUSE_MLX: ${{ github.event_name == 'pull_request' && steps.result.outputs.cache-hit == 'true' }}
+        GORACE: atexit_sleep_ms=0
+        OLLAMA_TEST_REQUIRE_MLX: '1'
+      run: |
+        flags=()
+        args=()
+        if [[ "$RACE" == true ]]; then
+          flags+=(-race)
+        else
+          args+=(-args -test.bench=. -test.benchtime=1x)
+        fi
+        packages=(./...)
+        if [[ "$REUSE_MLX" == true && -s "$RUNNER_TEMP/mlx-passed" ]]; then
+          echo "Reusing MLX tests from $(cat "$RUNNER_TEMP/mlx-passed")"
+          go list "${flags[@]}" ./mlx/... ./mlxrunner/... > "$RUNNER_TEMP/mlx-packages"
+          other=$(go list "${flags[@]}" ./... | grep -Fvx -f "$RUNNER_TEMP/mlx-packages")
+          read -ra packages <<< "${other//$'\n'/ }"
+        else
+          REUSE_MLX=false
+        fi
+        go test -count=1 "${flags[@]}" "${packages[@]}" "${args[@]}"
+        if [[ "$REUSE_MLX" != true ]]; then
+          echo "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT" > "$RUNNER_TEMP/mlx-passed"
+        fi
