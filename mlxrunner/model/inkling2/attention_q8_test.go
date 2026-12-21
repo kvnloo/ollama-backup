@@ -20,7 +20,7 @@ func q8TestAttention(rng *rand.Rand, hidden int) (a selfAttention, stacked *mlx.
 	const heads, kvHeads, headDim, relative, distances, taps = 24, 8, 128, 16, 1024, 4
 	const width, kvWidth = heads * headDim, kvHeads * headDim
 	qRows, kvRows = 2*width+heads*relative+heads, kvWidth+kvHeads*taps
-	stacked = draftTestValues(rng, 0.05, qRows+2*kvRows, hidden)
+	stacked = patternArray(mlx.DTypeBFloat16, []int{qRows + 2*kvRows, hidden}, 0, 0.001, 37, 211)
 	rows := func(start, end int) *nn.Linear {
 		return nn.NewLinear(stacked.Slice(mlx.Slice(start, end), mlx.Slice()), nil)
 	}
@@ -29,7 +29,7 @@ func q8TestAttention(rng *rand.Rand, hidden int) (a selfAttention, stacked *mlx.
 		QueryRows:          rows(0, qRows),
 		KeyRows:            rows(qRows, qRows+kvRows),
 		ValueRows:          rows(qRows+kvRows, qRows+2*kvRows),
-		Output:             nn.NewLinear(draftTestValues(rng, 0.02, hidden, width), nil),
+		Output:             nn.NewLinear(patternArray(mlx.DTypeBFloat16, []int{hidden, width}, 0, 0.0004, 41, 199), nil),
 		PositionProjection: draftTestValues(rng, 0.1, relative, distances),
 		QueryScale:         draftTestValues(rng, 1, heads, headDim),
 		RelativeScale:      draftTestValues(rng, 1, heads, relative),
@@ -205,7 +205,7 @@ func TestAttentionQ8TracksBF16(t *testing.T) {
 		if !mlx.MetalIsAvailable() {
 			t.Skip("requires Metal")
 		}
-		const hidden, tokens = 256, 3
+		const hidden, tokens = 3072, 3
 		rng := rand.New(rand.NewPCG(71, 73))
 		mlx.Scoped(func() {
 			bf16, stacked, qRows, kvRows := q8TestAttention(rng, hidden)

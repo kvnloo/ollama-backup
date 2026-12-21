@@ -17,7 +17,7 @@ func TestDraftFeatureBatchSnapshotOwnsRow(t *testing.T) {
 	for _, real := range []int{8, 4} {
 		mlxtest.RunSubtest(t, fmt.Sprintf("real=%d", real), func(t *mlxtest.T) {
 			const rows, tokens, width, keep = 8, 8, 8192, 3
-			rowBytes := 2 * real * width * 4
+			rowBytes := 2 * real * width * 2
 			mlx.DefaultStream().Synchronize()
 			mlx.ClearCache()
 			baseline := mlx.ActiveMemory()
@@ -45,7 +45,7 @@ func TestDraftFeatureBatchSnapshotOwnsRow(t *testing.T) {
 					}
 				}
 				c.lengths[keep] = real
-				features := mlx.FromValues(data, rows, 1, tokens, width)
+				features := mlx.FromValues(data, rows, 1, tokens, width).AsType(mlx.DTypeBFloat16)
 				c.Update(b, features, features)
 				mlx.Eval(c.State()...)
 				if offset := c.rows[keep].Offset(); offset != real {
@@ -70,7 +70,7 @@ func TestDraftFeatureBatchSnapshotOwnsRow(t *testing.T) {
 					t.Fatal("could not restore the surviving feature cache")
 				}
 				last := restored.View(&batch.Batch{SeqOffsets: []int32{int32(real)}, SeqQueryLens: []int32{1}}).V()
-				for i, value := range last.Floats() {
+				for i, value := range last.AsType(mlx.DTypeFloat32).Floats() {
 					if want := float32(keep*tokens + real); value != want {
 						t.Fatalf("feature %d = %g, want last real feature %g", i, value, want)
 					}

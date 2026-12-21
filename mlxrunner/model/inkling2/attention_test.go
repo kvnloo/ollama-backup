@@ -529,9 +529,9 @@ func TestForwardStackedMatchesSeparateProducts(t *testing.T) {
 	})
 }
 
-// When the fused relative-attention inputs decline (always off Metal; a table
-// that is not a multiple of 128 distances here), attention normalizes the
-// convolved keys and values itself and stays close to the fused route.
+// When the fused relative-attention inputs decline, as they always do off
+// Metal, attention normalizes the convolved keys and values itself and stays
+// close to the fused route.
 func TestAttendFallsBackFromFusedInputs(t *testing.T) {
 	mlxtest.Run(t, func(t *mlxtest.T) {
 		const tokens = shortTargetRows
@@ -544,8 +544,9 @@ func TestAttendFallsBackFromFusedInputs(t *testing.T) {
 			b := &batch.Batch{InputIDs: mlx.Zeros(mlx.DTypeInt32, 1, tokens), SeqOffsets: []int32{0}, SeqQueryLens: []int32{tokens}}
 			qp, kp, vp := draftTestValues(rng, 1, 1, tokens, qRows), draftTestValues(rng, 1, 1, tokens, kvRows), draftTestValues(rng, 1, 1, tokens, kvRows)
 			want := a.attend(qp, kp, vp, mlx.DTypeBFloat16, b, fused[0], fused[1], fused[2], false)
-			// The block reads only its first distances.
-			a.PositionProjection = a.PositionProjection.Slice(mlx.Slice(), mlx.Slice(0, 1000))
+			prologue := relativeAttentionPrologue
+			relativeAttentionPrologue = unavailableKernel()
+			defer func() { relativeAttentionPrologue = prologue }()
 			got := a.attend(qp, kp, vp, mlx.DTypeBFloat16, b, fallback[0], fallback[1], fallback[2], false)
 			requireDrift(t, "unfused inputs", got, want, 2e-2)
 		})

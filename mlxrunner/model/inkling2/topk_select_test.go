@@ -13,7 +13,8 @@ func checkTopKValues(t *mlxtest.T, name string, x *mlx.Array, k int) {
 	t.Helper()
 	rows, n := x.Dim(0), x.Dim(1)
 	values, indices := topKValues(x, k)
-	mlx.Eval(values, indices)
+	x, values = x.AsType(mlx.DTypeFloat32), values.AsType(mlx.DTypeFloat32)
+	mlx.Eval(x, values, indices)
 	gotValues, gotIndices, row := values.Floats(), indices.Ints(), x.Floats()
 	for r := range rows {
 		for j, want := range topKIDs(row[r*n:(r+1)*n], k) {
@@ -33,7 +34,7 @@ func TestTopKValues(t *testing.T) {
 			x := mlx.MulScalar(mlx.Sin(mlx.MulScalar(mlx.Arange(0, float64(rows*n), 1, mlx.DTypeFloat32), 0.37)), 24)
 			return x.AsType(mlx.DTypeInt32).AsType(mlx.DTypeFloat32).Reshape(rows, n)
 		}
-		vocabulary, small := tied(2, testVocabulary), tied(3, 997)
+		vocabulary, small := tied(2, testVocabulary), tied(3, 997).AsType(mlx.DTypeBFloat16)
 		for _, k := range []int{40, 64, 65} {
 			if v, _ := topKFast(vocabulary, k); (v != nil) != (mlx.MetalIsAvailable() && k <= 64) {
 				t.Fatalf("k=%d: selection kernel ran %t", k, v != nil)
