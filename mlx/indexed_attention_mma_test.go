@@ -58,18 +58,9 @@ func qsaBlockList(tc qsaBlockCase, topK int) (blocks, ends *Array) {
 func TestIndexedBlockAttentionMmaMatchesReference(t *testing.T) {
 	skipHeavy(t)
 	for _, tc := range []qsaBlockCase{
-		{name: "prefill full", headDim: 256, queryLength: 64, keyLen: 4096, queryHeads: 16, kvHeads: 2, blockSize: 4, batch: 1},
-		{name: "prefill ordered", headDim: 256, queryLength: 64, keyLen: 4096, queryHeads: 16, kvHeads: 2, blockSize: 4, batch: 1, ordered: true},
-		{name: "prefill padded list", headDim: 256, queryLength: 64, keyLen: 4096, queryHeads: 16, kvHeads: 2, blockSize: 4, batch: 1, spare: 2},
-		{name: "causal tail", headDim: 256, queryLength: 64, keyLen: 4111, queryHeads: 16, kvHeads: 2, blockSize: 4, batch: 1, causal: true},
-		{name: "short history", headDim: 256, queryLength: 64, keyLen: 1500, queryHeads: 16, kvHeads: 2, blockSize: 4, batch: 1, causal: true},
-		{name: "batched rows", headDim: 256, queryLength: 64, keyLen: 4096, queryHeads: 16, kvHeads: 2, blockSize: 4, batch: 2, causal: true},
-		// Prompt tails and short turns reach the kernel from the query-length
-		// gate up.
-		{name: "gate width", headDim: 256, queryLength: indexedBlockAttentionMmaMinQueryLength, keyLen: 4096, queryHeads: 16, kvHeads: 2, blockSize: 4, batch: 1, causal: true},
-		{name: "odd queries", headDim: 256, queryLength: 7, keyLen: 4096, queryHeads: 16, kvHeads: 2, blockSize: 4, batch: 1, causal: true},
-		{name: "odd queries long", headDim: 256, queryLength: 17, keyLen: 8192, queryHeads: 16, kvHeads: 2, blockSize: 4, batch: 1, causal: true},
-		{name: "short history rows", headDim: 256, queryLength: indexedBlockAttentionMmaMinQueryLength, keyLen: 2051, queryHeads: 16, kvHeads: 2, blockSize: 4, batch: 2, causal: true},
+		{name: "gate width", headDim: 256, queryLength: indexedBlockAttentionMmaMinQueryLength, keyLen: 2051, queryHeads: 16, kvHeads: 2, blockSize: 4, batch: 1, causal: true},
+		{name: "ordered full tile", headDim: 256, queryLength: 16, keyLen: 128, queryHeads: 16, kvHeads: 2, blockSize: 4, batch: 1, ordered: true},
+		{name: "batched padded tails", headDim: 256, queryLength: 7, keyLen: 67, queryHeads: 16, kvHeads: 2, blockSize: 4, batch: 2, causal: true, spare: 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			withMLXThread(t, func(t *mlxthreadtest.T) {

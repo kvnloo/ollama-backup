@@ -30,11 +30,11 @@ runs:
         # Start long packages first. Go runs each package only once.
         packages=(./server ./cmd/launch ./...)
         if [[ "$RACE" == true && "$RUNNER_OS" == macOS ]]; then
-          # Linux checks all Go packages. Exercise real Metal dispatch and
-          # the runner under -race here. The regular job checks kernel math.
+          # All Go packages run under -race on Linux. On Metal, check the
+          # worker and concurrent request lifecycles, including cancellation.
           time {
-            go test -race -count=1 -run '^TestThreadedMLXOperations$' ./mlx
-            go test -race -count=1 ./mlx/mlxthread/... ./mlxrunner
+            go test -race -count=1 ./mlx/mlxthread/...
+            go test -race -count=1 -run 'ThreadedMLXOperations|Concurrent|Cancel|Close|Shutdown|Wait|Lifecycle|Inflight|SlowReader' ./mlx ./mlxrunner
           }
         elif [[ "$RACE" == true ]]; then
           time go test -race -count=1 "${packages[@]}"

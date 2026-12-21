@@ -51,8 +51,8 @@ func TestOrderedWindowHistory(t *testing.T) {
 	}
 }
 
-// generationTags offsets every rewrite's tags past all positions a sequence
-// writes (80 operations of at most 20 rows), so stale rows never match.
+// Each generation starts past every position the sequence can write,
+// so stale rows never match.
 const generationTags = 4096
 
 func runOrderedSequence(window, step int, seed uint64) error {
@@ -205,6 +205,42 @@ func runOrderedSequence(window, step int, seed uint64) error {
 		}
 	}
 	return nil
+}
+
+// A held rollback point still owns its rows when the live cache rewinds
+// past them and reuses their slots.
+func TestOrderedSnapshotSurvivesOverwrite(t *testing.T) {
+	mlxtest.Run(t, func(t *mlxtest.T) {
+		c := NewOrderedWindowKVCache(8)
+		defer c.Free()
+		c.PrepareSnapshots([]int{2})
+		k, v := distinctKV(1, 3, 1, 2)
+		c.Update(newKVBatch(0, 3), k, v)
+		held := c.TakeSnapshots()[0]
+		if held == nil {
+			t.Fatal("missing rollback point")
+		}
+		defer held.Close()
+
+		if !c.Restore(nil, 0) || c.Restore(nil, 2) {
+			t.Fatal("live rewind must discard the later rows")
+		}
+		c.PrepareSnapshots([]int{0})
+		k, v = distinctKV(11, 3, 1, 2)
+		c.Update(newKVBatch(0, 3), k, v)
+		if zero := c.TakeSnapshots()[0]; zero != nil {
+			zero.Close()
+			t.Fatal("empty prefix retained a snapshot")
+		}
+		if !c.Restore(held, 2) {
+			t.Fatal("failed to restore overwritten rows")
+		}
+		state := c.State()
+		got, err := readTags(state[0], state[1])
+		if err != nil || !slices.Equal(got, []float32{1, 2}) {
+			t.Fatalf("restored %v, %v, want [1 2]", got, err)
+		}
+	})
 }
 
 // TestOrderedSnapshotHoldsOneWindow checks that a snapshot of an ordered buffer

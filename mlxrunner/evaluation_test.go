@@ -83,6 +83,29 @@ func TestWholeForwardRows(t *testing.T) {
 	})
 }
 
+func TestEvaluationCanceledBeforeAdmission(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	// No receiver is available. The scheduler must not wait for a slot.
+	r := &Runner{}
+	if err := r.scheduleEvaluation(ctx, nil, nil, nil); !errors.Is(err, context.Canceled) {
+		t.Fatalf("before enqueue: %v", err)
+	}
+
+	// Cancellation can also arrive between enqueue and admission.
+	s := &batchScheduler{slots: make([]*batchSlot, 1)}
+	req := &evaluationRequest{ctx: ctx, done: make(chan error, 1)}
+	s.admitEvaluation(req, 0)
+	select {
+	case err := <-req.done:
+		if !errors.Is(err, context.Canceled) || s.slots[0] != nil {
+			t.Fatalf("canceled evaluation took a slot or returned %v", err)
+		}
+	default:
+		t.Fatal("canceled request never completed")
+	}
+}
+
 func TestEvaluationCancellationAndSlotReuse(t *testing.T) {
 	testCtx := t.Context()
 	mlxtest.Run(t, func(t *mlxtest.T) {

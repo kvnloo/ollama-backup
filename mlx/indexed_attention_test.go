@@ -51,7 +51,7 @@ func TestIndexedBlockScaledDotProductAttentionMatchesGraph(t *testing.T) {
 	// repeat at the MMA gate. Only decode needs a full selection budget.
 	for _, tc := range []indexedBlockAttentionCase{
 		{"decode past budget", DTypeBFloat16, [2]int{4, 2}, 256, 2052, 4, 1, 1, false},
-		{"complete blocks", DTypeBFloat16, [2]int{4, 2}, 32, 64, 4, 5, 2, false},
+		{"complete blocks", DTypeBFloat16, [2]int{4, 2}, 32, 64, 4, 7, 2, false},
 		{"batched causal tails", DTypeFloat16, [2]int{4, 2}, 256, 37, 16, 3, 2, true},
 		{"grouped causal", DTypeBFloat16, [2]int{16, 2}, 256, 67, 4, indexedBlockAttentionMmaMinQueryLength, 1, true},
 	} {
