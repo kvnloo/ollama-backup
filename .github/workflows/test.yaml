@@ -446,11 +446,8 @@ jobs:
         run: git diff --exit-code -- app/ui/app/codegen/gotypes.gen.ts
 
       # Keep test diagnostics after setup failures, but release superseded runs.
-      - name: go test on macOS
-        if: ${{ !cancelled() && runner.os == 'macOS' }}
-        uses: ./.github/actions/test-macos
       - name: go test
-        if: ${{ !cancelled() && runner.os != 'macOS' }}
+        if: ${{ !cancelled() }}
         uses: ./.github/actions/test-go
 
       - name: go test app with live updater tag
@@ -476,7 +473,6 @@ jobs:
             go.mod
             go.sum
             mlx/include/mlx/c/*.h
-            ${{ runner.os == 'macOS' && '.github/actions/test-macos/action.yml' || '' }}
       - uses: actions/setup-node@v4
         with:
           node-version: '20'
@@ -487,13 +483,7 @@ jobs:
         run: |
           npm ci
           npm run build
-      - name: go test -race on macOS
-        if: runner.os == 'macOS'
-        uses: ./.github/actions/test-macos
-        with:
-          race: 'true'
       - name: go test -race
-        if: runner.os != 'macOS'
         uses: ./.github/actions/test-go
         with:
           race: 'true'

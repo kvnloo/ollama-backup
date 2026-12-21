@@ -14,7 +14,6 @@ on:
       - 'mlx/include/mlx/c/*.h'
       - .github/workflows/go-cache.yaml
       - '.github/actions/test-go/**'
-      - '.github/actions/test-macos/**'
       - .github/scripts/prepare_mlx_darwin.sh
 
 permissions:
@@ -49,7 +48,6 @@ jobs:
           go-version-file: go.mod
           cache-dependency-path: |
             ${{ matrix.dependencies }}
-            ${{ runner.os == 'macOS' && matrix.race && '.github/actions/test-macos/action.yml' || '' }}
       - uses: actions/setup-node@v4
         with:
           node-version: '20'
@@ -65,13 +63,7 @@ jobs:
         if: matrix.race
         working-directory: ./app/ui/app
         run: npm run build
-      - name: Run full macOS suite
-        if: runner.os == 'macOS'
-        uses: ./.github/actions/test-macos
-        with:
-          race: ${{ matrix.race }}
-      - name: Run full Linux or Windows suite
-        if: runner.os != 'macOS'
+      - name: Run full Go suite
         uses: ./.github/actions/test-go
         with:
           race: ${{ matrix.race }}
