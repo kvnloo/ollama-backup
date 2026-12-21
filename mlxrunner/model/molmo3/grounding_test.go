@@ -652,7 +652,9 @@ func TestGroundingCloseDuringPrefill(t *testing.T) {
 			t.Fatal(err)
 		}
 		mlx.Eval(mlx.Collect(m)...)
-		baseline := mlx.ActiveMemory()
+		// The first media encode initializes shared MLX operations.
+		// Compare closed requests at the same point after initialization.
+		baseline := -1
 		for range 3 {
 			mlx.Scoped(func() {
 				item := groundingFixtureItem()
@@ -669,9 +671,11 @@ func TestGroundingCloseDuringPrefill(t *testing.T) {
 				// Cancellation and a prefill error use the same unconditional close.
 			})
 			mlx.DefaultStream().Synchronize()
-			if current := mlx.ActiveMemory(); current != baseline {
+			current := mlx.ActiveMemory()
+			if baseline >= 0 && current != baseline {
 				t.Fatalf("cancelled request retained %d bytes", current-baseline)
 			}
+			baseline = current
 		}
 	})
 }

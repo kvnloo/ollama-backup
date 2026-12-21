@@ -3,6 +3,7 @@ package dflash
 import (
 	"fmt"
 	"math"
+	"os"
 	"slices"
 	"testing"
 
@@ -12,6 +13,15 @@ import (
 	"github.com/ollama/ollama/mlxrunner/cache"
 	"github.com/ollama/ollama/mlxrunner/nn"
 )
+
+// MLX reads the TF32 setting on first use. The FP32 reference needs
+// full precision across batch shapes, regardless of test order.
+func TestMain(m *testing.M) {
+	if err := os.Setenv("MLX_ENABLE_TF32", "0"); err != nil {
+		panic(err)
+	}
+	os.Exit(m.Run())
+}
 
 // Use aligned nontrivial projections, eight trained rows, two KV heads, and
 // group-16 dynamic convolutions. Every weight is generated for this fixture.
@@ -161,8 +171,6 @@ func TestQuantizedBatchDeltaRejectsInvalidComparisons(t *testing.T) {
 
 func TestDraftQuantizedBatchContexts(t *testing.T) {
 	mlxtest.SkipHeavy(t)
-	// The FP32 reference requires full-precision matmuls across batch shapes.
-	t.Setenv("MLX_ENABLE_TF32", "0")
 	// Compare an empty and a wrapped cache in the same forward, then
 	// swap the active row and finish with both rows idle.
 	const rows = 2
