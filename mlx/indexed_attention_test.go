@@ -49,17 +49,17 @@ func TestIndexedBlockScaledDotProductAttentionMatchesGraph(t *testing.T) {
 	skipHeavy(t)
 	// Cover a single row with a full selection budget, and batched partial
 	// causal blocks at the MMA gate.
-	cases := []indexedBlockAttentionCase{
+	for _, tc := range []indexedBlockAttentionCase{
 		{"decode past budget", DTypeBFloat16, [2]int{16, 2}, 256, 2052, 4, 1, 1, false},
 		{"batched causal", DTypeBFloat16, [2]int{16, 2}, 256, 67, 4, indexedBlockAttentionMmaMinQueryLength, 2, true},
-	}
-	if CUDAIsAvailable() {
-		cases = append(cases, indexedBlockAttentionCase{"small heads", DTypeFloat16, [2]int{4, 2}, 32, 37, 16, 3, 2, true})
-	}
-	for _, tc := range cases {
+		{"small heads", DTypeFloat16, [2]int{4, 2}, 32, 37, 16, 3, 2, true},
+	} {
 		t.Run(tc.name, func(t *testing.T) {
 			withMLXThread(t, func(mt *mlxthreadtest.T) {
 				requireGPUKernel(mt)
+				if tc.dtype == DTypeFloat16 && !CUDAIsAvailable() {
+					mt.Skip("one more Metal kernel for a shape no model uses")
+				}
 				Scoped(func() {
 					runIndexedBlockAttentionParity(mt, tc)
 				})
