@@ -195,66 +195,71 @@ func TestEngramIndependentOwners(t *testing.T) {
 
 func TestEngramSnapshotRetainsOnlyTail(t *testing.T) {
 	mlxtest.SkipHeavy(t)
-	for _, mode := range []string{"direct", "scheduled", "live"} {
-		for _, dtype := range []mlx.DType{mlx.DTypeFloat32, mlx.DTypeBFloat16} {
-			for _, tokens := range []int{128, 1024} {
-				t.Run(fmt.Sprintf("%s/%s/%d", mode, dtype, tokens), func(t *testing.T) {
-					mlxtest.Run(t, func(t *mlxtest.T) {
-						if !mlx.MetalIsAvailable() {
-							t.Skip("requires Metal allocation accounting")
+	// Even in BF16 a retained chunk exceeds the nine-row tail and 64 KiB slack.
+	const tokens, channels = 256, 512
+	for _, tc := range []struct {
+		mode  string
+		dtype mlx.DType
+	}{
+		{"direct", mlx.DTypeFloat32},
+		{"scheduled", mlx.DTypeBFloat16},
+		{"live", mlx.DTypeBFloat16},
+	} {
+		mode, dtype := tc.mode, tc.dtype
+		t.Run(mode, func(t *testing.T) {
+			mlxtest.Run(t, func(t *mlxtest.T) {
+				if !mlx.MetalIsAvailable() {
+					t.Skip("requires Metal allocation accounting")
+				}
+				measure := func(check bool) {
+					before := engramActiveMemory()
+					c := newEngramCache(2, 9, channels, 9)
+					defer c.Free()
+					end := tokens
+					if mode == "scheduled" {
+						end = tokens / 2
+						c.PrepareSnapshots([]int{end})
+					}
+					putEngramChunk(c, 0, tokens, dtype)
+					if c.Offset() != tokens {
+						t.Fatalf("live offset = %d, want %d", c.Offset(), tokens)
+					}
+					history, conv, close := c.history, c.convHistory, c.Free
+					size := history.NumBytes() + conv.NumBytes()
+					if mode != "live" {
+						var s *engramSnapshot
+						if mode == "scheduled" {
+							s = takeEngramSnapshots(t, c, end)[0]
+						} else {
+							s = c.Snapshot(0).(*engramSnapshot)
+							defer s.Close()
 						}
-						const channels = 10240
-						measure := func(check bool) {
-							before := engramActiveMemory()
-							c := newEngramCache(2, 9, channels, 9)
-							defer c.Free()
-							end := tokens
-							if mode == "scheduled" {
-								end = tokens / 2
-								c.PrepareSnapshots([]int{end})
-							}
-							putEngramChunk(c, 0, tokens, dtype)
-							if c.Offset() != tokens {
-								t.Fatalf("live offset = %d, want %d", c.Offset(), tokens)
-							}
-							history, conv, close := c.history, c.convHistory, c.Free
-							size := history.NumBytes() + conv.NumBytes()
-							if mode != "live" {
-								var s *engramSnapshot
-								if mode == "scheduled" {
-									s = takeEngramSnapshots(t, c, end)[0]
-								} else {
-									s = c.Snapshot(0).(*engramSnapshot)
-									defer s.Close()
-								}
-								if s.offset != end {
-									t.Fatalf("snapshot offset = %d, want %d", s.offset, end)
-								}
-								history, conv, close, size = s.history, s.convHistory, s.Close, s.Size()
-								c.Free()
-							}
-							checkEngramTail(t, history, conv, end, channels, dtype)
-							bytesPerValue := 4
-							if dtype == mlx.DTypeBFloat16 {
-								bytesPerValue = 2
-							}
-							if want := 2*8 + 9*channels*bytesPerValue; size != want {
-								t.Fatalf("logical size = %d, want %d", size, want)
-							}
-							if check {
-								checkEngramMemory(t, before, size, 1)
-							}
-							close()
-							if check {
-								checkEngramMemory(t, before, 0, 0)
-							}
+						if s.offset != end {
+							t.Fatalf("snapshot offset = %d, want %d", s.offset, end)
 						}
-						measure(false) // Warm the same operations before taking the baseline.
-						measure(true)
-					})
-				})
-			}
-		}
+						history, conv, close, size = s.history, s.convHistory, s.Close, s.Size()
+						c.Free()
+					}
+					checkEngramTail(t, history, conv, end, channels, dtype)
+					bytesPerValue := 4
+					if dtype == mlx.DTypeBFloat16 {
+						bytesPerValue = 2
+					}
+					if want := 2*8 + 9*channels*bytesPerValue; size != want {
+						t.Fatalf("logical size = %d, want %d", size, want)
+					}
+					if check {
+						checkEngramMemory(t, before, size, 1)
+					}
+					close()
+					if check {
+						checkEngramMemory(t, before, 0, 0)
+					}
+				}
+				measure(false) // Warm the same operations before taking the baseline.
+				measure(true)
+			})
+		})
 	}
 }
 

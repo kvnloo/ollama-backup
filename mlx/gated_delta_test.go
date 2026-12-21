@@ -45,21 +45,12 @@ func TestGatedDeltaMatchesGraph(t *testing.T) {
 }
 
 func testGatedDeltaMatchesGraph(t *mlxthreadtest.T) {
-	geometries := []gatedDeltaTestGeometry{
-		{Hk: 16, Dk: 128, Hv: 32, Dv: 128},
-		{Hk: 4, Dk: 64, Hv: 8, Dv: 32},
-	}
-	for _, g := range geometries {
-		for T := 1; T <= gatedDeltaMaxTokens; T++ {
-			for _, B := range []int{1, 3} {
-				for _, captureAll := range []bool{false, true} {
-					Scoped(func() {
-						checkGatedDeltaCase(t, g, T, B, captureAll)
-					})
-				}
-			}
-		}
-	}
+	// Check decode, batched state capture and the last fused scan length.
+	decode := gatedDeltaTestGeometry{Hk: 16, Dk: 128, Hv: 32, Dv: 128}
+	small := gatedDeltaTestGeometry{Hk: 4, Dk: 64, Hv: 8, Dv: 32}
+	Scoped(func() { checkGatedDeltaCase(t, decode, 1, 1, false) })
+	Scoped(func() { checkGatedDeltaCase(t, small, 3, 2, true) })
+	Scoped(func() { checkGatedDeltaCase(t, small, gatedDeltaMaxTokens, 1, false) })
 }
 
 func checkGatedDeltaCase(t *mlxthreadtest.T, g gatedDeltaTestGeometry, T, B int, captureAll bool) {

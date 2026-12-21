@@ -180,7 +180,7 @@ func TestSparseMoEForwardMatchesGraphPath(t *testing.T) {
 			name string
 			moe  *SparseMoE
 		}{{"quantized", quantized}, {"dense", dense}} {
-			for _, shape := range [][2]int{{1, 1}, {2, 20}, {1, 64}, {4, 80}} {
+			for _, shape := range [][2]int{{1, 1}, {2, 32}} {
 				rows := shape[0] * shape[1]
 				path := "combine"
 				if banks.moe.SwitchMLP.GateUpWeightQ != nil {

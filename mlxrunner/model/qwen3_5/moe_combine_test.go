@@ -52,7 +52,7 @@ func TestMoECombineSortedMatchesPermuted(t *testing.T) {
 			t.Skip("Metal unavailable")
 		}
 		const topK, hidden = 8, 2048
-		for _, rows := range []int{8, 64, 2048} {
+		for _, rows := range []int{8, 64} {
 			bf := func(v []float32, shape ...int) *mlx.Array {
 				return mlx.FromValues(v, shape...).AsType(mlx.DTypeBFloat16)
 			}

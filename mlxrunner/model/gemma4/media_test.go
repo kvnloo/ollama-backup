@@ -288,13 +288,13 @@ func TestPrepareMediaExpansion(t *testing.T) {
 
 func TestPrepareMediaDynamicImages(t *testing.T) {
 	t.Parallel()
-	// Only the dimensions matter here. Use a single channel for the large
-	// document so the fixture doesn't have to encode or drop an alpha plane.
+	// Two adjacent image budgets exercise dynamic sizing. Check the
+	// largest budget below without generating millions of pixels.
 	var small, document bytes.Buffer
 	if err := png.Encode(&small, image.NewRGBA(image.Rect(0, 0, 320, 240))); err != nil {
 		t.Fatal(err)
 	}
-	if err := png.Encode(&document, image.NewGray(image.Rect(0, 0, 1800, 1400))); err != nil {
+	if err := png.Encode(&document, image.NewGray(image.Rect(0, 0, 512, 384))); err != nil {
 		t.Fatal(err)
 	}
 	for _, kind := range []string{"gemma4_vision", "gemma4_unified_vision"} {
@@ -321,6 +321,10 @@ func TestPrepareMediaDynamicImages(t *testing.T) {
 				m.VisionTower = &VisionTower{}
 			}
 
+			if h, w, err := dynamicVisionTargetSize(1400, 1800, m.Vision); err != nil || w != 1776 || h != 1392 {
+				t.Fatalf("large document size = %d×%d, %v, want 1776×1392", w, h, err)
+			}
+
 			segments := []model.Segment{
 				{Tokens: []int32{9}},
 				{Kind: "image", Data: small.Bytes()},
@@ -334,11 +338,11 @@ func TestPrepareMediaDynamicImages(t *testing.T) {
 			type expectedImage struct{ start, end, w, h, soft int }
 			want := []expectedImage{
 				{1, 66, 432, 336, 63},
-				{68, 1143, 1776, 1392, 1073},
+				{68, 200, 624, 480, 130},
 			}
 			if !m.Vision.unified() {
 				want[0] = expectedImage{1, 83, 480, 384, 80}
-				want[1].start, want[1].end = 85, 1160
+				want[1].start, want[1].end = 85, 217
 			}
 			if len(prepared.Items) != 2 || len(prepared.Tokens) != want[1].end {
 				t.Fatalf("items = %d, tokens = %d", len(prepared.Items), len(prepared.Tokens))

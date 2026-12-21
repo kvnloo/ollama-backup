@@ -126,8 +126,12 @@ func TestMoEKernelsEdgeScaleCodes(t *testing.T) {
 				}
 			}
 		}
-		const rows = 4
+		// Hold weights and inputs fixed across codes to isolate scale decoding.
+		const rows = 2
 		clean := randomExpertBank(random, testKernelExperts, 2*testWidth, testHidden)
+		cleanDown := randomExpertBank(random, testKernelExperts, testHidden, testWidth)
+		x, ids, weights := expertInputs(random, rows, testKernelExperts)
+		hidden := qwen3_5.MoEGateUpSwiGLU(x, clean.Weight, clean.Scales, clean.GlobalScale, ids, testTopK).Reshape(rows, testTopK, 1, testWidth)
 		for _, c := range []struct {
 			name string
 			code uint8
@@ -140,9 +144,7 @@ func TestMoEKernelsEdgeScaleCodes(t *testing.T) {
 			{"largest finite", 0x7e, false},
 			{"nan", 0x7f, true},
 		} {
-			x, ids, weights := expertInputs(random, rows, testKernelExperts)
-
-			gateUp := withScale(randomExpertBank(random, testKernelExperts, 2*testWidth, testHidden), c.code)
+			gateUp := withScale(clean, c.code)
 			got := qwen3_5.MoEGateUpSwiGLU(x, gateUp.Weight, gateUp.Scales, gateUp.GlobalScale, ids, testTopK)
 			if got == nil {
 				t.Fatalf("%s: gate/up kernel declined", c.name)
@@ -158,9 +160,7 @@ func TestMoEKernelsEdgeScaleCodes(t *testing.T) {
 				requireBF16Close(t, c.name+" gate/up", got, want)
 			}
 
-			// The down kernel reads finite activations from the clean bank.
-			hidden := qwen3_5.MoEGateUpSwiGLU(x, clean.Weight, clean.Scales, clean.GlobalScale, ids, testTopK).Reshape(rows, testTopK, 1, testWidth)
-			down := withScale(randomExpertBank(random, testKernelExperts, testHidden, testWidth), c.code)
+			down := withScale(cleanDown, c.code)
 			shared, gate := mlx.Zeros(mlx.DTypeBFloat16, rows, testHidden), weights.Slice(mlx.Slice(), mlx.Slice(0, 1)).Reshape(rows, 1)
 			gotDown := qwen3_5.MoEDownCombine(hidden.Reshape(rows*testTopK, testWidth), down.Weight, down.Scales, down.GlobalScale,
 				ids, weights, shared, gate, testTopK)

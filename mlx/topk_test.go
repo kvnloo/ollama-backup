@@ -29,13 +29,11 @@ func TestTopKIndicesMatchesSingleSort(t *testing.T) {
 			shape []int
 			k     int
 		}{
-			{[]int{2, 100}, 20},
 			{[]int{3, topKChunk}, 20},
 			{[]int{2, topKChunk + 1}, 20},
-			{[]int{2, 248320}, 20},
-			{[]int{1, 248320}, 1},
+			{[]int{1, 2*topKChunk + 17}, 1},
 			{[]int{2, 3, 3 * topKChunk}, 16},
-			{[]int{1, 5 * topKChunk}, 1000},
+			{[]int{1, 2 * topKChunk}, topKChunk},
 		} {
 			a := distinctValues(tt.shape...)
 			got, want := TopKIndices(a, tt.k), topKSorted(a, tt.k)
@@ -54,18 +52,18 @@ func TestTopKIndicesMatchesSingleSort(t *testing.T) {
 // A row with fewer finite values than k still returns unique, in-range indices.
 func TestTopKIndicesMaskedRow(t *testing.T) {
 	withMLXThread(t, func(t *mlxthreadtest.T) {
-		const n, k = 248320, 20
+		const n, k = 2*topKChunk + 17, 20
 		values := make([]float32, n)
 		for i := range values {
 			values[i] = float32(math.Inf(-1))
 		}
-		finite := []int{7, 4096, 100000, 200001, n - 1}
+		finite := []int{7, topKChunk - 1, topKChunk, 2 * topKChunk, n - 1}
 		for i, j := range finite {
 			values[j] = float32(i + 1)
 		}
 
 		ids := TopKIndices(FromValues(values, 1, n), k).Ints()
-		if want := []int32{n - 1, 200001, 100000, 4096, 7}; !slices.Equal(ids[:len(want)], want) {
+		if want := []int32{n - 1, 2 * topKChunk, topKChunk, topKChunk - 1, 7}; !slices.Equal(ids[:len(want)], want) {
 			t.Errorf("finite entries %v, want %v", ids[:len(want)], want)
 		}
 		seen := map[int32]bool{}

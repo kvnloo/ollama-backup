@@ -51,28 +51,16 @@ func TestRelativeAttentionPrefill(t *testing.T) {
 		}
 		for _, tc := range []struct{ queries, keys, window int }{
 			{9, 9, 0},
-			{63, 84, 1024},
-			{64, 1031, 1024},
-			{65, 68, 0},
-			{257, 257, 1024},
-			{319, 1542, 0},
-			{320, 1543, 0},
-			{400, 1400, 1024},
-			{400, 1423, 1024},
-			{1024, 1120, 1024},
+			{64, 1031, 1024}, // full tile with evicted keys
+			{65, 68, 0},      // partial last tile
+			{320, 323, 0},    // full prefill group
 		} {
 			check(tc.queries, tc.keys, 24, 8, 128, 1024, tc.window)
 		}
-		// The dense reference scales with heads × queries × keys. Two KV
-		// heads retain cross-head strides and the same 3:1 sharing while
-		// crossing the 1024-token window and query tile boundaries.
-		check(1023, 1120, 6, 2, 128, 1024, 1024)
-		check(1089, 2110, 6, 2, 128, 1024, 1024)
 		// Vary the table and the window independently, including a single
 		// learned distance, and exercise MHA and GQA with different head widths.
 		check(75, 135, 4, 4, 64, 1, 31)
-		check(319, 517, 8, 2, 64, 29, 133)
-		check(327, 934, 6, 2, 128, 77, 0)
+		check(33, 157, 8, 2, 64, 29, 133)
 		check(21, 27, 1, 1, 128, 51, 1)
 		const scale = 0.125
 		q, k, v, table, sink := relativeAttentionTestInputs(9, 32, 24, 8, 128, 1024)

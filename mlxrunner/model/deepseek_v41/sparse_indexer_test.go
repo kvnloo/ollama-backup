@@ -2,7 +2,6 @@ package deepseek_v41
 
 import (
 	"math"
-	"math/rand/v2"
 	"slices"
 	"testing"
 
@@ -104,34 +103,35 @@ func TestCandidateBlocksPadPartialLastBlock(t *testing.T) {
 func TestSparseIndexerRowBlocksMatchOneBlock(t *testing.T) {
 	mlxtest.SkipHeavy(t)
 	mlxtest.Run(t, func(t *mlxtest.T) {
-		const heads, width, low, hidden, length, count, start = 32, 128, 64, 64, 2047, 3000, 2000
-		rng := rand.New(rand.NewPCG(1, 2))
-		values := func(n int, scale float64) []float32 {
-			v := make([]float32, n)
-			for i := range v {
-				v[i] = float32(rng.NormFloat64() * scale)
-			}
-			return v
+		// Cross two key-block boundaries and end on a partial block.
+		const heads, width, length, count, start = 2, 16, 17, 73, 56
+		// Put the score in an unrotated channel, with a distinct rank for
+		// each key. Near-ties can reorder when MLX switches matmul kernels.
+		query := make([]float32, heads*width)
+		query[0], query[width] = 1, 1
+		keyData := make([]float32, count*width)
+		for i := range count {
+			keyData[i*width] = float32(1 + (i*17)%count)
 		}
 		source := &sparseIndexer{
-			Query:              nn.NewLinear(mlx.FromValues(values(heads*width*low, 0.1), heads*width, low), nil),
-			Weights:            nn.NewLinear(mlx.FromValues(values(heads*hidden, 0.1), heads, hidden), nil),
+			Query:              nn.NewLinear(mlx.FromValues(query, heads*width, 1), nil),
+			Weights:            nn.NewLinear(mlx.FromValues([]float32{1, 1}, heads, 1), nil),
 			Heads:              heads,
 			Width:              width,
-			TopK:               512,
+			TopK:               8,
 			CandidateSource:    true,
-			CandidateBlocks:    8,
-			CandidateBlockSize: 128,
+			CandidateBlocks:    3,
+			CandidateBlockSize: 8,
 		}
-		x := mlx.FromValues(values(length*hidden, 1), 1, length, hidden)
-		queryLow := mlx.FromValues(values(length*low, 1), 1, length, low)
-		keys := mlx.FromValues(values(count*width, 1), 1, count, width)
+		x := mlx.AddScalar(mlx.Zeros(mlx.DTypeFloat32, 1, length, 1), 1)
+		queryLow := x
+		keys := mlx.FromValues(keyData, 1, count, width)
 		frequencies := []float32{1, 0.1, 0.01, 0.001}
 
 		later := *source
 		later.CandidateSource = false
 		later.UsesCandidates = true
-		// Release the large score tensors as each graph is evaluated. Both
+		// Release the score tensors as each graph is evaluated. Both
 		// block sizes compare against the same full-length reference.
 		selectRows := func(rows int) (selected, candidates, filtered []int32) {
 			out := mlx.ScopedEval(func() []*mlx.Array {
@@ -142,7 +142,10 @@ func TestSparseIndexerRowBlocksMatchOneBlock(t *testing.T) {
 			return out[0].Ints(), out[1].Ints(), out[2].Ints()
 		}
 		wholeSel, wholeMask, wholeLater := selectRows(length)
-		for _, rows := range []int{256, 100} {
+		if slices.Equal(wholeSel, wholeLater) || slices.Equal(wholeSel[:source.TopK], wholeSel[len(wholeSel)-source.TopK:]) {
+			t.Fatal("fixture must exercise candidate filtering and changing causal limits")
+		}
+		for _, rows := range []int{8, 5} {
 			blockSel, blockMask, blockLater := selectRows(rows)
 			if !slices.Equal(wholeSel, blockSel) {
 				t.Fatalf("%d-row blocks select differently from one block", rows)

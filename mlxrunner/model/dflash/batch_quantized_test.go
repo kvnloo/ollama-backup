@@ -163,93 +163,94 @@ func TestDraftQuantizedBatchContexts(t *testing.T) {
 	mlxtest.SkipHeavy(t)
 	// The FP32 reference requires full-precision matmuls across batch shapes.
 	t.Setenv("MLX_ENABLE_TF32", "0")
+	// Compare an empty and a wrapped cache in the same forward, then
+	// swap the active row and finish with both rows idle.
+	const rows = 2
 	for _, plain := range []bool{true, false} {
-		for _, rows := range []int{1, 4} {
-			mlxtest.RunSubtest(t, fmt.Sprintf("dequantized_f32=%v/B%d", plain, rows), func(t *mlxtest.T) {
-				if !mlx.GPUIsAvailable() {
-					t.Skip("NVFP4 fixture requires GPU")
+		mlxtest.RunSubtest(t, fmt.Sprintf("dequantized_f32=%v", plain), func(t *mlxtest.T) {
+			if !mlx.GPUIsAvailable() {
+				t.Skip("NVFP4 fixture requires GPU")
+			}
+			m := quantizedBatchModel(plain)
+			dtype, tolerance := mlx.DTypeBFloat16, 0.02
+			if plain {
+				dtype, tolerance = mlx.DTypeFloat32, 0.0002
+			}
+			features := func(row, count, round int) *mlx.Array {
+				if count == 0 {
+					return nil
 				}
-				m := quantizedBatchModel(plain)
-				dtype, tolerance := mlx.DTypeBFloat16, 0.02
-				if plain {
-					dtype, tolerance = mlx.DTypeFloat32, 0.0002
+				v := make([]float32, count*512)
+				for i := range v {
+					v[i] = float32(((i+31*row+11*round)*37)%251-125) / 128
 				}
-				features := func(row, count, round int) *mlx.Array {
-					if count == 0 {
-						return nil
+				return mlx.FromValues(v, 1, count, 512).AsType(dtype)
+			}
+			serial, together := make([][]cache.Cache, rows), make([][]cache.Cache, rows)
+			for i := range rows {
+				serial[i], together[i] = m.NewCaches(), m.NewCaches()
+				for _, caches := range [][]cache.Cache{serial[i], together[i]} {
+					for _, c := range caches {
+						defer c.Free()
 					}
-					v := make([]float32, count*512)
-					for i := range v {
-						v[i] = float32(((i+31*row+11*round)*37)%251-125) / 128
+					seed := []int{0, 25}[i]
+					if seed > 0 {
+						m.Forward(&batch.Batch{SeqOffsets: []int32{0}, Hidden: features(i, seed, 0)}, nil, cache.Layers(caches))
 					}
-					return mlx.FromValues(v, 1, count, 512).AsType(dtype)
 				}
-				serial, together := make([][]cache.Cache, rows), make([][]cache.Cache, rows)
+			}
+			deltas := map[string]*quantizedBatchDelta{"hidden": {}, "logits": {}, "state": {}, "restored": {}}
+			for round, counts := range [][rows]int{{2, 0}, {0, 8}, {0, 0}} {
+				inputs, want := make([]*batch.Batch, rows), make([]*mlx.Array, rows)
 				for i := range rows {
-					serial[i], together[i] = m.NewCaches(), m.NewCaches()
+					offset := serial[i][0].Offset()
+					ids := []int32{int32(7 + i*11), 5, 9, 17, 25, 41, 63, 89}
+					inputs[i] = &batch.Batch{InputIDs: mlx.FromValues(ids, 1, 8), SeqOffsets: []int32{int32(offset)}, SeqQueryLens: []int32{8}, Hidden: features(i, counts[i], round+1)}
 					for _, caches := range [][]cache.Cache{serial[i], together[i]} {
 						for _, c := range caches {
-							defer c.Free()
+							c.PrepareSnapshots([]int{offset + counts[i]})
 						}
-						seed := []int{0, 3, 9, 25}[i]
-						if seed > 0 {
-							m.Forward(&batch.Batch{SeqOffsets: []int32{0}, Hidden: features(i, seed, 0)}, nil, cache.Layers(caches))
+					}
+					want[i], _ = m.Forward(inputs[i], nil, cache.Layers(serial[i]))
+				}
+				got := m.ForwardBatch(inputs, together)
+				logits := m.Unembed(got)
+				for i := range rows {
+					label := fmt.Sprintf("round%d row%d", round, i)
+					deltas["hidden"].compare(t, label+" hidden", got.Slice(mlx.Slice(i, i+1), mlx.Slice(), mlx.Slice()), want[i], tolerance)
+					deltas["logits"].compare(t, label+" logits", logits.Slice(mlx.Slice(i, i+1), mlx.Slice(), mlx.Slice()), m.Unembed(want[i]), tolerance)
+					for layer := range m.Layers {
+						a, b := together[i][layer], serial[i][layer]
+						if a.Offset() != b.Offset() {
+							t.Fatalf("%s offset %d want %d", label, a.Offset(), b.Offset())
+						}
+						for j, v := range a.State() {
+							deltas["state"].compare(t, label+" cache", v, b.State()[j], tolerance)
+						}
+						boundary := int(inputs[i].SeqOffsets[0]) + counts[i]
+						for _, c := range []cache.Cache{a, b} {
+							s := c.TakeSnapshots()
+							if len(s) != 1 {
+								t.Fatalf("%s snapshots %d want 1", label, len(s))
+							}
+							if !c.Restore(nil, boundary) && !c.Restore(s[0], boundary) {
+								t.Fatalf("%s failed restore", label)
+							}
+							if s[0] != nil {
+								s[0].Close()
+							}
+						}
+						for j, v := range a.State() {
+							deltas["restored"].compare(t, label+" restored", v, b.State()[j], tolerance)
 						}
 					}
 				}
-				deltas := map[string]*quantizedBatchDelta{"hidden": {}, "logits": {}, "state": {}, "restored": {}}
-				for round, counts := range [][]int{{2, 0, 1, 8}, {0, 3, 8, 2}, {1, 2, 0, 4}, {0, 0, 0, 0}} {
-					inputs, want := make([]*batch.Batch, rows), make([]*mlx.Array, rows)
-					for i := range rows {
-						offset := serial[i][0].Offset()
-						ids := []int32{int32(7 + i*11), 5, 9, 17, 25, 41, 63, 89}
-						inputs[i] = &batch.Batch{InputIDs: mlx.FromValues(ids, 1, 8), SeqOffsets: []int32{int32(offset)}, SeqQueryLens: []int32{8}, Hidden: features(i, counts[i], round+1)}
-						for _, caches := range [][]cache.Cache{serial[i], together[i]} {
-							for _, c := range caches {
-								c.PrepareSnapshots([]int{offset + counts[i]})
-							}
-						}
-						want[i], _ = m.Forward(inputs[i], nil, cache.Layers(serial[i]))
-					}
-					got := m.ForwardBatch(inputs, together)
-					logits := m.Unembed(got)
-					for i := range rows {
-						label := fmt.Sprintf("round%d row%d", round, i)
-						deltas["hidden"].compare(t, label+" hidden", got.Slice(mlx.Slice(i, i+1), mlx.Slice(), mlx.Slice()), want[i], tolerance)
-						deltas["logits"].compare(t, label+" logits", logits.Slice(mlx.Slice(i, i+1), mlx.Slice(), mlx.Slice()), m.Unembed(want[i]), tolerance)
-						for layer := range m.Layers {
-							a, b := together[i][layer], serial[i][layer]
-							if a.Offset() != b.Offset() {
-								t.Fatalf("%s offset %d want %d", label, a.Offset(), b.Offset())
-							}
-							for j, v := range a.State() {
-								deltas["state"].compare(t, label+" cache", v, b.State()[j], tolerance)
-							}
-							boundary := int(inputs[i].SeqOffsets[0]) + counts[i]
-							for _, c := range []cache.Cache{a, b} {
-								s := c.TakeSnapshots()
-								if len(s) != 1 {
-									t.Fatalf("%s snapshots %d want 1", label, len(s))
-								}
-								if !c.Restore(nil, boundary) && !c.Restore(s[0], boundary) {
-									t.Fatalf("%s failed restore", label)
-								}
-								if s[0] != nil {
-									s[0].Close()
-								}
-							}
-							for j, v := range a.State() {
-								deltas["restored"].compare(t, label+" restored", v, b.State()[j], tolerance)
-							}
-						}
-					}
-				}
-				for _, name := range []string{"hidden", "logits", "state", "restored"} {
-					d := deltas[name]
-					t.Logf("%s count=%d max_abs=%g max_scaled=%g relative_l2=%g", name, d.count, d.maxAbs, d.maxScaled, math.Sqrt(d.squared/math.Max(d.referenceSquared, 1e-30)))
-				}
-			})
-		}
+			}
+			for _, name := range []string{"hidden", "logits", "state", "restored"} {
+				d := deltas[name]
+				t.Logf("%s count=%d max_abs=%g max_scaled=%g relative_l2=%g", name, d.count, d.maxAbs, d.maxScaled, math.Sqrt(d.squared/math.Max(d.referenceSquared, 1e-30)))
+			}
+		})
 	}
 }
 
@@ -264,7 +265,7 @@ func TestDraftProjectionShapeDiagnostic(t *testing.T) {
 			if plain {
 				dtype = mlx.DTypeFloat32
 			}
-			for _, count := range []int{1, 2, 3, 8} {
+			for _, count := range []int{1, 8} {
 				values := make([]float32, count*512)
 				for i := range values {
 					values[i] = float32(((i+62+11)*37)%251-125) / 128

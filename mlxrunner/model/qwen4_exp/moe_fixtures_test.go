@@ -14,7 +14,7 @@ const (
 
 	// testKernelExperts sizes the kernel tests' banks: the kernels index any
 	// expert id, so the count only sets how much fixture data to build.
-	testKernelExperts = 16
+	testKernelExperts = testTopK + 1
 )
 
 // randomExpertBank returns an NVFP4 expert bank of random weights: packed

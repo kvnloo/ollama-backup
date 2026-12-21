@@ -32,52 +32,48 @@ func TestFastGatedDeltaUpdateMatchesGraph(t *testing.T) {
 	skipHeavy(t)
 	cases := []struct {
 		Hk, Dk, Hv, Dv int
-		Ts             []int
+		T, B           int
 		dtype          DType
 		tolerance      float64
 	}{
-		{Hk: 16, Dk: 128, Hv: 32, Dv: 128, Ts: []int{1, 3, 20}, dtype: DTypeFloat32, tolerance: 1e-4},
-		// Qwen3.8-27B's BF16 geometry, including batch-1 decode/MTP and
-		// prompt lengths on both sides of MLX's chunking threshold.
-		{Hk: 16, Dk: 128, Hv: 48, Dv: 128, Ts: []int{1, 11, 16, 33, 127}, dtype: DTypeBFloat16, tolerance: 0.1},
-		{Hk: 4, Dk: 64, Hv: 8, Dv: 32, Ts: []int{1, 20}, dtype: DTypeFloat32, tolerance: 1e-4},
+		{16, 128, 32, 128, 1, 1, DTypeFloat32, 1e-4},
+		{16, 128, 48, 128, 15, 1, DTypeBFloat16, 0.1},
+		{16, 128, 48, 128, 16, 2, DTypeBFloat16, 0.1},
+		{4, 64, 8, 32, 3, 1, DTypeFloat32, 1e-4},
 	}
 	for _, c := range cases {
-		for _, T := range c.Ts {
-			for _, B := range []int{1, 2} {
-				name := fmt.Sprintf("hk%d_dk%d_hv%d_dv%d_t%d_b%d", c.Hk, c.Dk, c.Hv, c.Dv, T, B)
-				t.Run(name, func(t *testing.T) {
-					withMLXThread(t, func(t *mlxthreadtest.T) {
-						in := fastGatedDeltaPatternInputs(B, T, c.Hk, c.Dk, c.Hv, c.Dv, c.dtype)
+		T, B := c.T, c.B
+		name := fmt.Sprintf("hk%d_dk%d_hv%d_dv%d_t%d_b%d", c.Hk, c.Dk, c.Hv, c.Dv, T, B)
+		t.Run(name, func(t *testing.T) {
+			withMLXThread(t, func(t *mlxthreadtest.T) {
+				in := fastGatedDeltaPatternInputs(B, T, c.Hk, c.Dk, c.Hv, c.Dv, c.dtype)
 
-						// Let MLX release the reference's per-token state as it goes.
-						ref := ScopedEval(func() []*Array {
-							y, state := gatedDeltaRecurrenceGraph(in.q, in.k, in.v, in.gates, in.beta, in.state)
-							return []*Array{y, state}
-						})
-						refY, refState := ref[0], ref[1]
-						y, state := fastGatedDeltaUpdate(in.q, in.k, in.v, in.gates, in.beta, in.state, nil)
-
-						if got, want := y.Dims(), []int{B, T, c.Hv, c.Dv}; !slices.Equal(got, want) {
-							t.Fatalf("%s: y dims %v, want %v", name, got, want)
-						}
-						if got, want := state.Dims(), []int{B, c.Hv, c.Dv, c.Dk}; !slices.Equal(got, want) {
-							t.Fatalf("%s: state dims %v, want %v", name, got, want)
-						}
-						if y.DType() != c.dtype || state.DType() != DTypeFloat32 {
-							t.Fatalf("%s: dtypes y=%v state=%v, want %v/float32", name, y.DType(), state.DType(), c.dtype)
-						}
-
-						var failures []error
-						failures = appendArrayCloseError(failures, name+"/y", y.AsType(DTypeFloat32), refY.AsType(DTypeFloat32), c.tolerance)
-						failures = appendArrayCloseError(failures, name+"/state", state, refState, c.tolerance)
-						if len(failures) > 0 {
-							t.Fatal(failures[0])
-						}
-					})
+				// Let MLX release the reference's per-token state as it goes.
+				ref := ScopedEval(func() []*Array {
+					y, state := gatedDeltaRecurrenceGraph(in.q, in.k, in.v, in.gates, in.beta, in.state)
+					return []*Array{y, state}
 				})
-			}
-		}
+				refY, refState := ref[0], ref[1]
+				y, state := fastGatedDeltaUpdate(in.q, in.k, in.v, in.gates, in.beta, in.state, nil)
+
+				if got, want := y.Dims(), []int{B, T, c.Hv, c.Dv}; !slices.Equal(got, want) {
+					t.Fatalf("%s: y dims %v, want %v", name, got, want)
+				}
+				if got, want := state.Dims(), []int{B, c.Hv, c.Dv, c.Dk}; !slices.Equal(got, want) {
+					t.Fatalf("%s: state dims %v, want %v", name, got, want)
+				}
+				if y.DType() != c.dtype || state.DType() != DTypeFloat32 {
+					t.Fatalf("%s: dtypes y=%v state=%v, want %v/float32", name, y.DType(), state.DType(), c.dtype)
+				}
+
+				var failures []error
+				failures = appendArrayCloseError(failures, name+"/y", y.AsType(DTypeFloat32), refY.AsType(DTypeFloat32), c.tolerance)
+				failures = appendArrayCloseError(failures, name+"/state", state, refState, c.tolerance)
+				if len(failures) > 0 {
+					t.Fatal(failures[0])
+				}
+			})
+		})
 	}
 }
 

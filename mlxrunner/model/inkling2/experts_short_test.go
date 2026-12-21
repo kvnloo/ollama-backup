@@ -86,9 +86,9 @@ func TestShortExpertsMatchStockGather(t *testing.T) {
 						topK:   topK, gateCap: 4, upCap: 25,
 					}
 					mode := name
-					// Each side of the 4- and 8-route chunks and the 16-row tile,
-					// and the route-table boundary on devices that support it.
-					rowsToTest := []int{1, 2, 4, 5, 8, 9, 16}
+					// Decode, a partial tile, a full tile and (when supported)
+					// the first route-table case. TestShortGatherQMMPlans covers dispatch.
+					rowsToTest := []int{1, 5, 16}
 					if shortGatherQMM(mlx.Zeros(mlx.DTypeFloat32, 17, 1, 1, hidden), e.GateUp.Weight, e.GateUp.BlockScales,
 						mlx.Zeros(mlx.DTypeInt32, 17, topK), mode) != nil {
 						rowsToTest = append(rowsToTest, 17)

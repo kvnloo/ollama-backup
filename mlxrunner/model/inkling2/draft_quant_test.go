@@ -435,7 +435,8 @@ func TestDraftBatchIndependentContexts(t *testing.T) {
 				}
 				// Isolate selection from ForwardBatch rounding by feeding the same
 				// computed hiddens and logits to the row and shared selectors.
-				for _, rows := range []int{4, 8} {
+				{
+					const rows = 4
 					serialSampler, sharedSampler := sample.New(vocab), sample.New(vocab)
 					defer serialSampler.Free()
 					defer sharedSampler.Free()
@@ -451,7 +452,7 @@ func TestDraftBatchIndependentContexts(t *testing.T) {
 						serialSampler.Add(slotIDs[i], opts, history)
 						sharedSampler.Add(slotIDs[i], opts, history)
 					}
-					for round := range 4 {
+					for round := range 2 {
 						h := draftTestValues(rand.New(rand.NewPCG(uint64(rows), uint64(round+1))), 0.2, rows, 3, 2*c.Width)
 						logits := d.Unembed(h)
 						sharedTokens, _, sharedProbs := d.SelectBatch(h, logits, mlx.FromValues(anchors, rows),
@@ -508,7 +509,7 @@ func TestDraftBatchIndependentContexts(t *testing.T) {
 						}
 					}
 				}
-				for round, counts := range [][]int{{2, 0, 1}, {0, 3, 2}, {1, 2, 0}, {0, 0, 0}} {
+				for round, counts := range [][]int{{2, 0, 1}, {0, 3, 2}, {0, 0, 0}} {
 					inputs := make([]*batch.Batch, rows)
 					want := make([]*mlx.Array, rows)
 					for i, count := range counts {

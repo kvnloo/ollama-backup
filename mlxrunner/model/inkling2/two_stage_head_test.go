@@ -107,21 +107,22 @@ func TestTwoStageHeadMatchesBF16Head(t *testing.T) {
 		const k = 40
 		// Nine slices at model width still span two threadgroups in the
 		// first top-k pass, which processes eight slices per threadgroup.
-		sizes := []struct {
-			vocab, width int
-			scale        float64
-		}{{2048, 256, 0.5}, {9 * topKSlice, 2304, 0.05}}
-		shapes := [][2]int{{1, 1}, {1, 4}, {1, 8}, {9, 1}, {2, 8}, {3, 8}, {4, 7}, {batchedRequests, shortTargetRows}}
-		for _, size := range sizes {
-			weight := tiedRows(rng, size.scale, size.vocab, size.width)
-			for _, logitCap := range []float32{30, 0} {
-				m := newTwoStageTestModel(weight, logitCap)
-				for _, shape := range shapes {
-					name := fmt.Sprintf("width %d cap %v %v", size.width, logitCap, shape)
-					hidden := draftTestValues(rng, 1, shape[0], shape[1], size.width)
-					requireTwoStageHeadMatches(t, name, m, hidden, k)
-				}
-			}
+		small := tiedRows(rng, 0.5, 2048, 256)
+		wide := tiedRows(rng, 0.05, 9*topKSlice, 2304)
+		for _, tc := range []struct {
+			weight        *mlx.Array
+			logitCap      float32
+			batch, tokens int
+		}{
+			{small, 30, 1, 1},
+			{small, 0, batchedRequests, shortTargetRows},
+			{wide, 0, 2, 8},
+			{wide, 30, 4, 7},
+		} {
+			width := tc.weight.Dim(1)
+			name := fmt.Sprintf("width %d cap %v batch %d tokens %d", width, tc.logitCap, tc.batch, tc.tokens)
+			hidden := draftTestValues(rng, 1, tc.batch, tc.tokens, width)
+			requireTwoStageHeadMatches(t, name, newTwoStageTestModel(tc.weight, tc.logitCap), hidden, k)
 		}
 	})
 }

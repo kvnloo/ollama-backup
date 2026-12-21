@@ -69,13 +69,13 @@ func TestPrepareAudioMediaChunks(t *testing.T) {
 	t.Parallel()
 	m := newAudioTestModel()
 
-	// 61 s: three chunks of at most 30 s, one soft-token run each, back to
-	// back inside one boa/eoa pair.
-	prepared, err := m.PrepareMedia([]model.Segment{{Kind: "audio", Data: wavPCM16(976000)}})
+	// One sample past 30 seconds must split into two runs inside one
+	// BOA/EOA pair.
+	prepared, err := m.PrepareMedia([]model.Segment{{Kind: "audio", Data: wavPCM16(480001)}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(prepared.Items) != 3 {
+	if len(prepared.Items) != 2 {
 		t.Fatalf("%d items", len(prepared.Items))
 	}
 	next := 1
@@ -84,8 +84,11 @@ func TestPrepareAudioMediaChunks(t *testing.T) {
 		if item.Range != [2]int{next, next + int(n)} || item.Source != 0 || !item.Causal {
 			t.Fatalf("item %d range %v source %d causal %v, want [%d %d]", i, item.Range, item.Source, item.Causal, next, next+int(n))
 		}
-		if n > 750 {
-			t.Fatalf("item %d: %d tokens exceed one 30 s chunk", i, n)
+		if n <= 0 || n > 750 {
+			t.Fatalf("item %d: %d tokens, want 1 to 750", i, n)
+		}
+		if frames := item.Dims[0]; frames <= 0 || frames > 2999 || len(item.MediaData) != frames*audioMelBins {
+			t.Fatalf("item %d: %d frames, %d mel values", i, frames, len(item.MediaData))
 		}
 		next += int(n)
 	}

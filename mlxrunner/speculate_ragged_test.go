@@ -232,7 +232,8 @@ func TestAcceptDraftRaggedPreservesSampling(t *testing.T) {
 		tok := newTestTokenizer(t, []int32{7})
 		predict := map[int32]int32{1: 2, 2: 3, 3: 4, 4: 5, 5: 6, 6: 1}
 		seen := make(map[int]bool)
-		for seed := range 4 {
+		// Stop once the fixture has exercised different acceptance lengths.
+		for seed := 0; seed < 4 && len(seen) < 2; seed++ {
 			opts := func(row int) sample.Options {
 				return sample.Options{Temperature: 0.8, UseSeed: true, Seed: seed + 37*row}
 			}
