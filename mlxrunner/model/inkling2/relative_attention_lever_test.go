@@ -36,14 +36,16 @@ func leverUniform(seed uint64, dims ...int) *mlx.Array {
 func checkPrologueOutputs(t *mlxtest.T, label string, got, want []*mlx.Array) {
 	t.Helper()
 	names := [...]string{"q", "k", "v", "table", "sink"}
-	var counts [len(names)]*mlx.Array
-	for i, name := range names {
-		if got[i].Size() != want[i].Size() {
-			t.Fatalf("%s %s length = %d, want %d", label, name, got[i].Size(), want[i].Size())
+	counts := mlx.ScopedEval(func() []*mlx.Array {
+		counts := make([]*mlx.Array, len(names))
+		for i, name := range names {
+			if got[i].Size() != want[i].Size() {
+				t.Fatalf("%s %s length = %d, want %d", label, name, got[i].Size(), want[i].Size())
+			}
+			counts[i] = mismatchCount(mlx.Contiguous(got[i], false), mlx.Contiguous(want[i], false))
 		}
-		counts[i] = mismatchCount(mlx.Contiguous(got[i], false), mlx.Contiguous(want[i], false))
-	}
-	mlx.Eval(counts[:]...)
+		return counts
+	})
 	for i, count := range counts {
 		if count.Int() != 0 {
 			t.Error(firstMismatch(label+" "+names[i], got[i], want[i]))
@@ -101,19 +103,21 @@ func TestRelativePrologueConfigsExact(t *testing.T) {
 					wide := projection.AsType(mlx.DTypeFloat32)
 					mlx.Eval(wide)
 					for _, c := range configs {
-						groups, split := c[0], c[1]
-						got := make([]*mlx.Array, 5)
-						proj := projection
-						if checked%2 == 1 {
-							proj = wide
-						}
-						got[0], got[1], got[2], got[3], got[4] = relativeAttentionInputsLaunch(groups, split, false, source, k, v, queryScale, relativeScale,
-							proj, tau, heads, kvHeads, 22.627417, 8.0, 1e-6)
-						if got[0] == nil {
-							t.Fatalf("%+v tau=%v config=%v: declined", s, withTau, c)
-						}
-						label := fmt.Sprintf("rows=%d tokens=%d distances=%d tau=%v config=%v", s.rows, s.tokens, s.distances, withTau, c)
-						checkPrologueOutputs(t, label, got, want)
+						mlx.Scoped(func() {
+							groups, split := c[0], c[1]
+							got := make([]*mlx.Array, 5)
+							proj := projection
+							if checked%2 == 1 {
+								proj = wide
+							}
+							got[0], got[1], got[2], got[3], got[4] = relativeAttentionInputsLaunch(groups, split, false, source, k, v, queryScale, relativeScale,
+								proj, tau, heads, kvHeads, 22.627417, 8.0, 1e-6)
+							if got[0] == nil {
+								t.Fatalf("%+v tau=%v config=%v: declined", s, withTau, c)
+							}
+							label := fmt.Sprintf("rows=%d tokens=%d distances=%d tau=%v config=%v", s.rows, s.tokens, s.distances, withTau, c)
+							checkPrologueOutputs(t, label, got, want)
+						})
 						checked++
 					}
 				})
