@@ -8,41 +8,57 @@ import (
 	"github.com/ollama/ollama/mlx/mlxthread/mlxthreadtest"
 )
 
+// mamba2TestShape has more heads than state groups, two rows, and a D that is
+// not a multiple of the kernel's four-row blocks. One shape is one GPU kernel.
+var mamba2TestShape = struct{ B, H, G, D, S int }{2, 4, 2, 5, 32}
+
+// The launch sizes the y dimension as D threads in blocks of min(D, 4).
+// Metal dispatches exactly D; CUDA rounds up to whole blocks, so a D that is
+// not a multiple of the block height leaves a tail of threads addressing rows
+// past the end. D of 5, 6 and 7 leave tails of 3, 2 and 1; D of 8 leaves none.
 func TestMamba2ScanMatchesReference(t *testing.T) {
 	withMLXThread(t, func(t *mlxthreadtest.T) {
 		requireGPUKernel(t)
-		var failures []error
-		in := newMamba2TestInputs(1, 3, 2, 2, 2, 32)
-		gotY, gotState, interior := Mamba2Scan(in.hidden, in.bState, in.cState, in.dt, in.state, in.a, in.d, in.dtBias, nil, false)
-		if len(interior) != 0 {
-			failures = append(failures, fmt.Errorf("interior states = %d, want 0 without captureAll", len(interior)))
+		s := mamba2TestShape
+		dims := []int{s.D}
+		if CUDAIsAvailable() {
+			dims = []int{2, 5, 6, 7, 8}
 		}
-		wantY, wantState := mamba2ScanReference(in.hidden, in.bState, in.cState, in.dt, in.state, in.a, in.d, in.dtBias)
-		failures = appendArrayCloseError(failures, "mamba2 scan y", gotY, wantY, 1e-5)
-		failures = appendArrayCloseError(failures, "mamba2 scan state", gotState, wantState, 1e-5)
+		var failures []error
+		for _, D := range dims {
+			in := newMamba2TestInputs(s.B, 3, s.H, s.G, D, s.S)
+			gotY, gotState, interior := Mamba2Scan(in.hidden, in.bState, in.cState, in.dt, in.state, in.a, in.d, in.dtBias, nil, false)
+			if len(interior) != 0 {
+				failures = append(failures, fmt.Errorf("D=%d interior states = %d, want 0 without captureAll", D, len(interior)))
+			}
+			wantY, wantState := mamba2ScanReference(in.hidden, in.bState, in.cState, in.dt, in.state, in.a, in.d, in.dtBias)
+			failures = appendArrayCloseError(failures, fmt.Sprintf("D=%d y", D), gotY, wantY, 1e-5)
+			failures = appendArrayCloseError(failures, fmt.Sprintf("D=%d state", D), gotState, wantState, 1e-5)
+		}
 		reportMamba2Failures(t, failures)
 	})
 }
 
 func TestMamba2ScanSoftplusExtremes(t *testing.T) {
-	for _, size := range []int{31, 32} { // graph fallback and GPU kernel
+	s := mamba2TestShape
+	for _, size := range []int{s.S - 1, s.S} { // graph fallback and GPU kernel
 		t.Run(fmt.Sprintf("state=%d", size), func(t *testing.T) {
 			withMLXThread(t, func(t *mlxthreadtest.T) {
-				if size == 32 {
+				if size == s.S {
 					requireGPUKernel(t)
 				}
 				// With zero decay coefficient and initial state, unit B/C/x and no
 				// skip connection, every state element is softplus(dt + bias).
 				for _, raw := range []float32{-100, -20, 0, 20, 100} {
 					in := mamba2TestInputs{
-						hidden: onesTest(DTypeFloat32, 1, 1, 1, 1),
-						bState: onesTest(DTypeFloat32, 1, 1, 1, size),
-						cState: onesTest(DTypeFloat32, 1, 1, 1, size),
-						dt:     FromValues([]float32{raw - 1}, 1, 1, 1),
-						state:  Zeros(DTypeFloat32, 1, 1, 1, size),
-						a:      Zeros(DTypeFloat32, 1),
-						d:      Zeros(DTypeFloat32, 1),
-						dtBias: onesTest(DTypeFloat32, 1),
+						hidden: onesTest(DTypeFloat32, s.B, 1, s.H, s.D),
+						bState: onesTest(DTypeFloat32, s.B, 1, s.G, size),
+						cState: onesTest(DTypeFloat32, s.B, 1, s.G, size),
+						dt:     AddScalar(Zeros(DTypeFloat32, s.B, 1, s.H), raw-1),
+						state:  Zeros(DTypeFloat32, s.B, s.H, s.D, size),
+						a:      Zeros(DTypeFloat32, s.H),
+						d:      Zeros(DTypeFloat32, s.H),
+						dtBias: onesTest(DTypeFloat32, s.H),
 					}
 					y, state, _ := Mamba2Scan(in.hidden, in.bState, in.cState, in.dt, in.state, in.a, in.d, in.dtBias, nil, false)
 					Eval(y, state)
@@ -72,7 +88,8 @@ func TestMamba2ScanCaptureAllMatchesPerTokenReference(t *testing.T) {
 		requireGPUKernel(t)
 		var failures []error
 		const T = 4
-		in := newMamba2TestInputs(1, T, 2, 2, 2, 32)
+		s := mamba2TestShape
+		in := newMamba2TestInputs(s.B, T, s.H, s.G, s.D, s.S)
 		gotY, gotEnd, gotInterior := Mamba2Scan(in.hidden, in.bState, in.cState, in.dt, in.state, in.a, in.d, in.dtBias, nil, true)
 		if len(gotInterior) != T-1 {
 			failures = append(failures, fmt.Errorf("interior states = %d, want %d", len(gotInterior), T-1))
@@ -94,43 +111,6 @@ func TestMamba2ScanCaptureAllMatchesPerTokenReference(t *testing.T) {
 			}
 		}
 		failures = appendArrayCloseError(failures, "captureAll end state", gotEnd, state, 1e-5)
-		reportMamba2Failures(t, failures)
-	})
-}
-
-func TestMamba2ScanGroupedStatesMatchRepeatedReference(t *testing.T) {
-	withMLXThread(t, func(t *mlxthreadtest.T) {
-		requireGPUKernel(t)
-		var failures []error
-		in := newMamba2TestInputs(1, 2, 4, 2, 2, 32)
-		gotY, gotState, _ := Mamba2Scan(in.hidden, in.bState, in.cState, in.dt, in.state, in.a, in.d, in.dtBias, nil, false)
-		wantY, wantState := mamba2ScanReference(
-			in.hidden,
-			repeatMambaGroupsForTest(in.bState, 2),
-			repeatMambaGroupsForTest(in.cState, 2),
-			in.dt, in.state, in.a, in.d, in.dtBias,
-		)
-		failures = appendArrayCloseError(failures, "grouped mamba2 y", gotY, wantY, 1e-5)
-		failures = appendArrayCloseError(failures, "grouped mamba2 state", gotState, wantState, 1e-5)
-		reportMamba2Failures(t, failures)
-	})
-}
-
-// The launch sizes the y dimension as D threads in blocks of min(D, 4).
-// Metal dispatches exactly D; CUDA rounds up to whole blocks, so a D that is
-// not a multiple of the block height leaves a tail of threads addressing rows
-// past the end. D of 5, 6 and 7 leave tails of 3, 2 and 1; D of 8 leaves none.
-func TestMamba2ScanHeadDimTailMatchesReference(t *testing.T) {
-	withMLXThread(t, func(t *mlxthreadtest.T) {
-		requireGPUKernel(t)
-		var failures []error
-		for _, D := range []int{5, 6, 7, 8} {
-			in := newMamba2TestInputs(1, 3, 2, 2, D, 32)
-			gotY, gotState, _ := Mamba2Scan(in.hidden, in.bState, in.cState, in.dt, in.state, in.a, in.d, in.dtBias, nil, false)
-			wantY, wantState := mamba2ScanReference(in.hidden, in.bState, in.cState, in.dt, in.state, in.a, in.d, in.dtBias)
-			failures = appendArrayCloseError(failures, fmt.Sprintf("D=%d y", D), gotY, wantY, 1e-5)
-			failures = appendArrayCloseError(failures, fmt.Sprintf("D=%d state", D), gotState, wantState, 1e-5)
-		}
 		reportMamba2Failures(t, failures)
 	})
 }
@@ -158,15 +138,10 @@ func TestMamba2ScanPaddedRowIsIdentity(t *testing.T) {
 	withMLXThread(t, func(t *mlxthreadtest.T) {
 		requireGPUKernel(t)
 		var failures []error
-		const (
-			B = 2
-			L = 3
-			H = 2
-			D = 2
-			S = 32
-		)
-		in := newMamba2TestInputs(B, L, H, H, D, S)
-		mask := FromValues([]bool{true, true, true, true, false, false}, B, L)
+		const L = 3
+		s := mamba2TestShape
+		in := newMamba2TestInputs(s.B, L, s.H, s.G, s.D, s.S)
+		mask := FromValues([]bool{true, true, true, true, false, false}, s.B, L)
 
 		gotY, gotState, _ := Mamba2Scan(in.hidden, in.bState, in.cState, in.dt, in.state, in.a, in.d, in.dtBias, mask, false)
 
@@ -183,7 +158,7 @@ func TestMamba2ScanPaddedRowIsIdentity(t *testing.T) {
 			failures = appendArrayCloseError(failures, fmt.Sprintf("row %d state", row), sliceRow(gotState, r), wantState, 1e-5)
 		}
 
-		pad := SliceStartStop(gotY, []int32{1, 1, 0, 0}, []int32{2, L, H, D})
+		pad := SliceStartStop(gotY, []int32{1, 1, 0, 0}, []int32{2, L, int32(s.H), int32(s.D)})
 		Eval(pad)
 		for i, v := range pad.Floats() {
 			if v != 0 {
@@ -278,6 +253,8 @@ func mamba2ScanReference(hidden, bState, cState, dt, state, a, d, dtBias *Array)
 	H := int32(hidden.Dim(2))
 	D := int32(hidden.Dim(3))
 
+	bState = repeatMambaGroupsForTest(bState, H/int32(bState.Dim(2)))
+	cState = repeatMambaGroupsForTest(cState, H/int32(cState.Dim(2)))
 	a = Reshape(a, 1, H, 1, 1)
 	d = Reshape(d, 1, H, 1)
 	outs := make([]*Array, 0, T)

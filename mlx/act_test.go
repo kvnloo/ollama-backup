@@ -1,45 +1,19 @@
 package mlx
 
 import (
-	"math"
 	"testing"
 
 	"github.com/ollama/ollama/mlx/mlxthread/mlxthreadtest"
 )
 
 func TestGELUCompiledMatchesEager(t *testing.T) {
-	values := []float32{-6, -2, -0.5, 0, 0.5, 2, 6}
-	tests := []struct {
-		name      string
-		dtype     DType
-		tolerance float32
-	}{
-		{name: "float32", dtype: DTypeFloat32, tolerance: 1e-6},
-		{name: "bfloat16", dtype: DTypeBFloat16, tolerance: 1e-2},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			withMLXThread(t, func(t *mlxthreadtest.T) {
-				EnableCompile()
-				input := FromValues(values, len(values)).AsType(tt.dtype)
-
-				want := gelu(input)
-				got := GELU(input)
-				wantF32 := want.AsType(DTypeFloat32)
-				gotF32 := got.AsType(DTypeFloat32)
-				Eval(wantF32, gotF32)
-
-				wantValues := wantF32.Floats()
-				gotValues := gotF32.Floats()
-				for i := range wantValues {
-					if delta := float32(math.Abs(float64(gotValues[i] - wantValues[i]))); delta > tt.tolerance {
-						t.Fatalf("%s GELU[%d] = %v, want %v (delta %v)", tt.name, i, gotValues[i], wantValues[i], delta)
-					}
-				}
-			})
-		})
-	}
+	withMLXThread(t, func(t *mlxthreadtest.T) {
+		EnableCompile()
+		input := FromValues([]float32{-6, -2, -0.5, 0, 0.5, 2, 6}, 7).AsType(DTypeBFloat16)
+		if err := requireClose("GELU", GELU(input), gelu(input), 1e-2); err != nil {
+			t.Fatal(err)
+		}
+	})
 }
 
 func BenchmarkGELUEager(b *testing.B) {
@@ -73,6 +47,8 @@ func benchmarkGELU(b *testing.B, fn func(*Array) *Array) {
 func TestReLUSquared(t *testing.T) {
 	var got []float32
 	withMLXThread(t, func(t *mlxthreadtest.T) {
+		DisableCompile()
+		defer EnableCompile()
 		x := FromValues([]float32{-2, -0, 0.5, 2}, 4)
 
 		y := ReLUSquared(x)

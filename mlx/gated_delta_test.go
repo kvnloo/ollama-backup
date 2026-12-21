@@ -12,6 +12,10 @@ type gatedDeltaTestGeometry struct {
 	Hk, Dk, Hv, Dv int
 }
 
+// servedGatedDelta is the Qwen 3.5 shape. Each geometry and scan length is its
+// own GPU kernel, so the tests share this one and few lengths.
+var servedGatedDelta = gatedDeltaTestGeometry{Hk: 16, Dk: 128, Hv: 32, Dv: 128}
+
 func (g gatedDeltaTestGeometry) packedDim() int { return 2*g.Hk*g.Dk + g.Hv*g.Dv }
 
 type gatedDeltaTestInputs struct {
@@ -46,11 +50,9 @@ func TestGatedDeltaMatchesGraph(t *testing.T) {
 
 func testGatedDeltaMatchesGraph(t *mlxthreadtest.T) {
 	// Check decode, batched state capture and the last fused scan length.
-	decode := gatedDeltaTestGeometry{Hk: 16, Dk: 128, Hv: 32, Dv: 128}
-	small := gatedDeltaTestGeometry{Hk: 4, Dk: 64, Hv: 8, Dv: 32}
-	Scoped(func() { checkGatedDeltaCase(t, decode, 1, 1, false) })
-	Scoped(func() { checkGatedDeltaCase(t, small, 3, 2, true) })
-	Scoped(func() { checkGatedDeltaCase(t, small, gatedDeltaMaxTokens, 1, false) })
+	Scoped(func() { checkGatedDeltaCase(t, servedGatedDelta, 1, 1, false) })
+	Scoped(func() { checkGatedDeltaCase(t, servedGatedDelta, 3, 2, true) })
+	Scoped(func() { checkGatedDeltaCase(t, servedGatedDelta, gatedDeltaMaxTokens, 1, false) })
 }
 
 func checkGatedDeltaCase(t *mlxthreadtest.T, g gatedDeltaTestGeometry, T, B int, captureAll bool) {
@@ -94,25 +96,34 @@ func TestGatedDeltaRecurrenceUsesFastUpdate(t *testing.T) {
 }
 
 // The decay gate is FP32 even when the projection and output are BF16.
-// Rounding it to BF16 compounds across the recurrent state.
+// Rounding it to BF16, as MLX's update for long scans does, compounds across
+// the recurrent state.
 func TestGatedDeltaDecayPrecision(t *testing.T) {
 	withMLXThread(t, func(t *mlxthreadtest.T) {
-		for _, tokens := range []int{1, gatedDeltaMaxTokens + 1} {
-			packed := Zeros(DTypeBFloat16, 1, tokens, 80)
-			ba := Zeros(DTypeBFloat16, 1, tokens, 2)
-			dtBias := Zeros(DTypeBFloat16, 1)
-			aExp := FromValues([]float32{0.00434}, 1)
-			state := AddScalar(Zeros(DTypeFloat32, 1, 1, 16, 32), 1)
+		for _, tc := range []struct {
+			tokens             int
+			tolerance, bf16Gap float64 // BF16 decay must differ by at least bf16Gap
+		}{
+			{3, 0.0002, 0},
+			{gatedDeltaMaxTokens + 1, 0.0002, 0.001},
+			{33, 0.0005, 0.005}, // MLX's fast update
+		} {
+			g, tokens := servedGatedDelta, tc.tokens
+			packed := Zeros(DTypeBFloat16, 1, tokens, g.packedDim())
+			ba := Zeros(DTypeBFloat16, 1, tokens, 2*g.Hv)
+			dtBias := Zeros(DTypeBFloat16, g.Hv)
+			aExp := AddScalar(Zeros(DTypeFloat32, g.Hv), 0.00434)
+			state := AddScalar(Zeros(DTypeFloat32, 1, g.Hv, g.Dv, g.Dk), 1)
 			_, got, _ := GatedDeltaPrecise(packed, ba, dtBias, aExp, state, nil, false)
 			Eval(got)
 			want := float32(math.Pow(math.Exp(-math.Ln2*0.00434), float64(tokens)))
-			if delta := float32(math.Abs(float64(got.Floats()[0] - want))); delta > 0.0002 {
+			if delta := math.Abs(float64(got.Floats()[0] - want)); delta > tc.tolerance {
 				t.Errorf("T=%d: state = %g, want %g (delta %g)", tokens, got.Floats()[0], want, delta)
 			}
-			if tokens > gatedDeltaMaxTokens {
+			if tc.bf16Gap > 0 {
 				_, original, _ := GatedDelta(packed, ba, dtBias, aExp, state, nil, false)
 				Eval(original)
-				if delta := math.Abs(float64(original.Floats()[0] - got.Floats()[0])); delta < 0.001 {
+				if delta := math.Abs(float64(original.Floats()[0] - got.Floats()[0])); delta < tc.bf16Gap {
 					t.Errorf("T=%d: default and precise decay states differ by only %g", tokens, delta)
 				}
 			}
@@ -120,33 +131,9 @@ func TestGatedDeltaDecayPrecision(t *testing.T) {
 	})
 }
 
-func TestGatedDeltaPreciseSkipsBF16FastUpdate(t *testing.T) {
-	withMLXThread(t, func(t *mlxthreadtest.T) {
-		if !MetalIsAvailable() {
-			t.Skip("requires Metal fast update")
-		}
-		const tokens, heads, width = 33, 16, 128
-		packed := Zeros(DTypeBFloat16, 1, tokens, 3*heads*width)
-		ba := Zeros(DTypeBFloat16, 1, tokens, 2*heads)
-		dtBias := Zeros(DTypeBFloat16, heads)
-		aExp := AddScalar(Zeros(DTypeFloat32, heads), 0.00434)
-		state := AddScalar(Zeros(DTypeFloat32, 1, heads, width, width), 1)
-		_, precise, _ := GatedDeltaPrecise(packed, ba, dtBias, aExp, state, nil, false)
-		_, original, _ := GatedDelta(packed, ba, dtBias, aExp, state, nil, false)
-		Eval(precise, original)
-		want := float32(math.Pow(math.Exp(-math.Ln2*0.00434), tokens))
-		if delta := math.Abs(float64(precise.Floats()[0] - want)); delta > 0.0005 {
-			t.Errorf("precise state = %g, want %g (delta %g)", precise.Floats()[0], want, delta)
-		}
-		if delta := math.Abs(float64(original.Floats()[0] - precise.Floats()[0])); delta < 0.005 {
-			t.Errorf("default and precise states differ by only %g", delta)
-		}
-	})
-}
-
 func TestGatedDeltaPreciseMatchesGraph(t *testing.T) {
 	withMLXThread(t, func(t *mlxthreadtest.T) {
-		in := gatedDeltaTestInputs36(gatedDeltaTestGeometry{Hk: 4, Dk: 64, Hv: 8, Dv: 32}, 3)
+		in := gatedDeltaTestInputs36(servedGatedDelta, 3)
 		for _, captureAll := range []bool{false, true} {
 			refY, refState, refInterior := gatedDeltaGraph(in.packed, in.ba, in.dtBias, in.aExp, in.state, captureAll, true)
 			y, state, interior := GatedDeltaPrecise(in.packed, in.ba, in.dtBias, in.aExp, in.state, nil, captureAll)
@@ -177,7 +164,7 @@ func TestGatedDeltaGraphRouting(t *testing.T) {
 // Contract misses — T beyond the kernel cap and a float32 packed input —
 // run the same step as graph ops.
 func testGatedDeltaGraphRouting(t *mlxthreadtest.T) {
-	g := gatedDeltaTestGeometry{Hk: 4, Dk: 64, Hv: 8, Dv: 32}
+	g := servedGatedDelta
 
 	check := func(name string, in gatedDeltaTestInputs, captureAll bool) {
 		y, end, interior := GatedDelta(in.packed, in.ba, in.dtBias, in.aExp, in.state, nil, captureAll)
@@ -243,8 +230,8 @@ func TestGatedDeltaBatchedRows(t *testing.T) {
 
 // Each batched row must match its own single-row launch bit-for-bit.
 func testGatedDeltaBatchedRows(t *mlxthreadtest.T) {
-	g := gatedDeltaTestGeometry{Hk: 4, Dk: 64, Hv: 8, Dv: 32}
-	for _, T := range []int{1, 5, 11} {
+	g := servedGatedDelta
+	for _, T := range []int{1, gatedDeltaMaxTokens} {
 		rows := []gatedDeltaTestInputs{gatedDeltaTestInputs36(g, T)}
 		rows = append(rows, scaledGatedDeltaRow(rows[0], 0.7), scaledGatedDeltaRow(rows[0], 0.4))
 
@@ -282,8 +269,8 @@ func TestGatedDeltaRaggedRows(t *testing.T) {
 // full output and final state must match a launch of only its real tokens
 // with zeros appended, while the full-length row is unaffected.
 func testGatedDeltaRaggedRows(t *mlxthreadtest.T) {
-	g := gatedDeltaTestGeometry{Hk: 4, Dk: 64, Hv: 8, Dv: 32}
-	const T, realLen = 6, 4
+	g := servedGatedDelta
+	const T, realLen = gatedDeltaMaxTokens, 1
 	row0 := gatedDeltaTestInputs36(g, T)
 	row1 := scaledGatedDeltaRow(row0, 0.7)
 

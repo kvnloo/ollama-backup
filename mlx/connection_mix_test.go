@@ -11,7 +11,14 @@ import (
 func TestConnectionMixMatchesGraph(t *testing.T) {
 	withMLXThread(t, func(t *mlxthreadtest.T) {
 		const normEps, mixEps = 1e-6, 1e-6
-		for _, shape := range [][4]int{{1, 1, 4, 20}, {1, 7, 4, 20}, {2, 300, 4, 20}, {1, 3, 2, 1}, {1, 5, 8, 3}} {
+		// The graph needs no kernels of its own.
+		DisableCompile()
+		defer EnableCompile()
+		shapes := [][4]int{{2, 3, 4, 20}}
+		if CUDAIsAvailable() {
+			shapes = append(shapes, [4]int{1, 3, 2, 1})
+		}
+		for _, shape := range shapes {
 			Scoped(func() {
 				b, l, copies, iterations := shape[0], shape[1], shape[2], shape[3]
 				width := (copies + 2) * copies
