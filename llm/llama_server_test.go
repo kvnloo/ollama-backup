@@ -3738,6 +3738,7 @@ func TestMemoryParsingWriterMemorySizeMmapPartialOffload(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
+				markModelFileSparse(f)
 				if err := f.Truncate(tt.fileSizeBytes); err != nil {
 					f.Close()
 					t.Fatal(err)

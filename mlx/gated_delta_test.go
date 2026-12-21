@@ -53,26 +53,33 @@ func testGatedDeltaMatchesGraph(t *mlxthreadtest.T) {
 		for T := 1; T <= gatedDeltaMaxTokens; T++ {
 			for _, B := range []int{1, 3} {
 				for _, captureAll := range []bool{false, true} {
-					name := fmt.Sprintf("hk%d_dk%d_T%d_B%d_all%v", g.Hk, g.Dk, T, B, captureAll)
-					in := batchGatedDeltaRows(gatedDeltaTestInputs36(g, T), B)
-					refY, refState, refInterior := gatedDeltaReference(in, captureAll)
-					y, state, interior := GatedDelta(in.packed, in.ba, in.dtBias, in.aExp, in.state, nil, captureAll)
-					if err := requireClose("y", y, refY, gatedDeltaGraphTol); err != nil {
-						t.Fatalf("%s: %v", name, err)
-					}
-					if err := requireClose("state", state, refState, gatedDeltaGraphTol); err != nil {
-						t.Fatalf("%s: %v", name, err)
-					}
-					if captureAll && len(interior) != len(refInterior) {
-						t.Fatalf("%s: interior count = %d, want %d", name, len(interior), len(refInterior))
-					}
-					for i := range interior {
-						if err := requireClose(fmt.Sprintf("interior[%d]", i), interior[i], refInterior[i], gatedDeltaGraphTol); err != nil {
-							t.Fatalf("%s: %v", name, err)
-						}
-					}
+					Scoped(func() {
+						checkGatedDeltaCase(t, g, T, B, captureAll)
+					})
 				}
 			}
+		}
+	}
+}
+
+func checkGatedDeltaCase(t *mlxthreadtest.T, g gatedDeltaTestGeometry, T, B int, captureAll bool) {
+	t.Helper()
+	name := fmt.Sprintf("hk%d_dk%d_T%d_B%d_all%v", g.Hk, g.Dk, T, B, captureAll)
+	in := batchGatedDeltaRows(gatedDeltaTestInputs36(g, T), B)
+	refY, refState, refInterior := gatedDeltaReference(in, captureAll)
+	y, state, interior := GatedDelta(in.packed, in.ba, in.dtBias, in.aExp, in.state, nil, captureAll)
+	if err := requireClose("y", y, refY, gatedDeltaGraphTol); err != nil {
+		t.Fatalf("%s: %v", name, err)
+	}
+	if err := requireClose("state", state, refState, gatedDeltaGraphTol); err != nil {
+		t.Fatalf("%s: %v", name, err)
+	}
+	if captureAll && len(interior) != len(refInterior) {
+		t.Fatalf("%s: interior count = %d, want %d", name, len(interior), len(refInterior))
+	}
+	for i := range interior {
+		if err := requireClose(fmt.Sprintf("interior[%d]", i), interior[i], refInterior[i], gatedDeltaGraphTol); err != nil {
+			t.Fatalf("%s: %v", name, err)
 		}
 	}
 }

@@ -27,9 +27,11 @@ runs:
         GORACE: atexit_sleep_ms=0
         OLLAMA_TEST_REQUIRE_MLX: ${{ runner.os == 'macOS' && '1' || '' }}
       run: |
+        # Start long packages first. Go runs each package only once.
+        packages=(./server ./cmd/launch ./...)
         if [[ "$RACE" == true ]]; then
-          time go test -race -count=1 ./...
+          time go test -race -count=1 "${packages[@]}"
         else
           # Passing benchmark flags to each binary keeps packages parallel.
-          time go test -count=1 ./... -args -test.bench=. -test.benchtime=1x
+          time go test -count=1 "${packages[@]}" -args -test.bench=. -test.benchtime=1x
         fi

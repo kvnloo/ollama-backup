@@ -50,7 +50,12 @@ func TestFastGatedDeltaUpdateMatchesGraph(t *testing.T) {
 					withMLXThread(t, func(t *mlxthreadtest.T) {
 						in := fastGatedDeltaPatternInputs(B, T, c.Hk, c.Dk, c.Hv, c.Dv, c.dtype)
 
-						refY, refState := gatedDeltaRecurrenceGraph(in.q, in.k, in.v, in.gates, in.beta, in.state)
+						// Let MLX release the reference's per-token state as it goes.
+						ref := ScopedEval(func() []*Array {
+							y, state := gatedDeltaRecurrenceGraph(in.q, in.k, in.v, in.gates, in.beta, in.state)
+							return []*Array{y, state}
+						})
+						refY, refState := ref[0], ref[1]
 						y, state := fastGatedDeltaUpdate(in.q, in.k, in.v, in.gates, in.beta, in.state, nil)
 
 						if got, want := y.Dims(), []int{B, T, c.Hv, c.Dv}; !slices.Equal(got, want) {
