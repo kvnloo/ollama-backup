@@ -4,6 +4,7 @@ package compatmigrate
 // unexported so GGUF writing stays local to this package.
 
 import (
+	"bufio"
 	"cmp"
 	"encoding/binary"
 	"fmt"
@@ -105,8 +106,10 @@ func writeGGUF(f *os.File, kv outKV, ts []*outTensor) error {
 		return err
 	}
 
+	// A tokenizer can have hundreds of thousands of small metadata entries.
+	w := bufio.NewWriter(f)
 	for _, key := range kv.Keys() {
-		if err := writeKV(f, arch, key, kv.Value(key)); err != nil {
+		if err := writeKV(w, arch, key, kv.Value(key)); err != nil {
 			return err
 		}
 	}
@@ -126,13 +129,16 @@ func writeGGUF(f *os.File, kv outKV, ts []*outTensor) error {
 	var s uint64
 	for i := range ts {
 		ts[i].Offset = s
-		if err := writeTensorInfo(f, ts[i]); err != nil {
+		if err := writeTensorInfo(w, ts[i]); err != nil {
 			return err
 		}
 		s += ts[i].size()
 		s += uint64(padding(int64(s), int64(alignment)))
 	}
 
+	if err := w.Flush(); err != nil {
+		return err
+	}
 	offset, err := f.Seek(0, io.SeekCurrent)
 	if err != nil {
 		return err

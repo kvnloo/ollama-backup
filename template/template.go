@@ -75,6 +75,14 @@ func Named(s string) (*named, error) {
 		return nil, err
 	}
 
+	// Avoid computing edit distances for templates already in the index.
+	// Keep the first match, just as the fuzzy search does for equal scores.
+	for _, t := range templates {
+		if t.Template == s {
+			return t, nil
+		}
+	}
+
 	var template *named
 	score := math.MaxInt
 	for _, t := range templates {

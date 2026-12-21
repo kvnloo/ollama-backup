@@ -60,6 +60,18 @@ func TestNamed(t *testing.T) {
 	}
 }
 
+func TestNamedNearMatch(t *testing.T) {
+	templates, err := templatesOnce()
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := templates[0]
+	got, err := Named(want.Template + "\n")
+	if err != nil || got == nil || got.Name != want.Name {
+		t.Fatalf("expected a near match for %s, got %v, %v", want.Name, got, err)
+	}
+}
+
 func TestTemplate(t *testing.T) {
 	cases := make(map[string][]api.Message)
 	for _, mm := range [][]api.Message{
