@@ -8,6 +8,7 @@ on:
     paths:
       - go.mod
       - go.sum
+      - 'mlx/include/mlx/c/*.h'
       - .github/workflows/go-cache.yaml
 
 permissions:
@@ -24,11 +25,14 @@ jobs:
             race: true
         include:
           - race: false
-            dependencies: go.sum
+            dependencies: |
+              go.sum
+              mlx/include/mlx/c/*.h
           - race: true
             dependencies: |
               go.mod
               go.sum
+              mlx/include/mlx/c/*.h
     runs-on: ${{ matrix.os }}
     env:
       CGO_ENABLED: '1'

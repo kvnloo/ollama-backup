@@ -417,6 +417,11 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: 'go.mod'
+          # Go's build cache does not track C headers in subdirectories.
+          # Keep both keys in sync with go-cache.yaml.
+          cache-dependency-path: |
+            go.sum
+            mlx/include/mlx/c/*.h
       - uses: actions/setup-node@v4
         with:
           node-version: '20'
@@ -458,13 +463,9 @@ jobs:
 
       - name: go test
         if: always()
-        env:
-          # Let Linux link the next packages while others wait on I/O.
-          GOFLAGS: ${{ runner.os == 'Linux' && '-p=8' || '' }}
         # -bench makes go test serialize all packages after the last build.
         # Pass the smoke run to the test binaries so packages can overlap.
-        # Start the slow server tests early. Go deduplicates package paths.
-        run: go test -count=1 ./server ./... -args '-test.bench=.' '-test.benchtime=1x'
+        run: go test -count=1 ./... -args '-test.bench=.' '-test.benchtime=1x'
 
       - name: go test app with live updater tag
         if: ${{ needs.changes.outputs.app_changed == 'True' && contains(fromJSON('["macos-latest","windows-latest"]'), matrix.os) }}
@@ -484,11 +485,11 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: 'go.mod'
-          # Include go.mod to give race-instrumented builds a separate cache
-          # from the regular job, which uses setup-go's default go.sum key.
+          # Include go.mod to keep race builds separate from the regular job.
           cache-dependency-path: |
             go.mod
             go.sum
+            mlx/include/mlx/c/*.h
       - name: Cache MLX Darwin release payload
         if: ${{ startsWith(matrix.os, 'macos') }}
         uses: actions/cache@v4
