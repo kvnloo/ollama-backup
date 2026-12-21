@@ -25,6 +25,9 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
+          cache-dependency-path: |
+            go.sum
+            mlx/include/mlx/c/*.h
       - name: Cache tokenizer data
         uses: actions/cache@v4
         with:
@@ -34,8 +37,10 @@ jobs:
       - name: Test published tokenizers
         run: |
           set -euo pipefail
-          go test -race -count=1 -timeout=10m -v ./mlxrunner/tokenizer/... | tee "${RUNNER_TEMP}/tokenizer-test.log"
-          if grep -q -- '--- SKIP' "${RUNNER_TEMP}/tokenizer-test.log"; then
-            echo "Tokenizer CI must run every case without skips" >&2
+          # The Linux race job checks parallel encoding with local fixtures.
+          log="${RUNNER_TEMP}/tokenizer-test.log"
+          time go test -count=1 -run '^TestTokenizerReference$' -v ./mlxrunner/tokenizer | tee "$log"
+          if ! grep -q -- '--- PASS: TestTokenizerReference/' "$log" || grep -q -- '--- SKIP' "$log"; then
+            echo "Tokenizer CI must run the reference cases without skips" >&2
             exit 1
           fi

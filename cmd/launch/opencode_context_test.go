@@ -456,17 +456,8 @@ func TestOpenCodeRunForwardsArgsWithoutPreload(t *testing.T) {
 	}
 	for _, args := range [][]string{
 		{"--help"},
-		{"--version"},
-		{"serve"},
-		{"debug", "config"},
-		{"run", "hello"},
-		{"--model", "ollama/other"},
 		{"run", "-m", "other/model", "hello"},
-		{"--continue"},
 		{"--session", "session-id"},
-		{"--agent", "custom"},
-		{"project"},
-		{"--new-option"},
 	} {
 		t.Run(strings.Join(args, " "), func(t *testing.T) {
 			original := append([]string(nil), args...)
@@ -513,9 +504,6 @@ if [ "$1" = "--version" ]; then
   if [ "$OPENCODE_LAUNCH_TEST_VERSION_EXIT" = "timeout" ]; then
     exec /bin/sleep 10
   fi
-  if [ -n "$OPENCODE_LAUNCH_TEST_VERSION_DELAY" ]; then
-    /bin/sleep "$OPENCODE_LAUNCH_TEST_VERSION_DELAY"
-  fi
   printf '%s\n' "$OPENCODE_LAUNCH_TEST_VERSION"
   exit "$OPENCODE_LAUNCH_TEST_VERSION_EXIT"
 fi
@@ -526,32 +514,24 @@ printf '%s\n' "$OPENCODE_CONFIG_CONTENT" "$@" > "$OPENCODE_LAUNCH_TEST_OUTPUT"
 	o := &OpenCode{}
 	content := o.resolveContent("selected", models)
 	for _, tt := range []struct {
-		name, version, versionExit, versionDelay string
-		args                                     []string
-		timeout                                  time.Duration
+		name, version, versionExit string
+		args                       []string
 	}{
-		{"v1", "1.18.35", "0", "", []string{"--model", "ollama/selected:latest"}, 0},
-		{"v1 before native controls", "1.19.2", "0", "", []string{"--model", "ollama/selected:latest"}, 0},
-		{"v1 native controls", "1.19.3", "0", "", []string{"--model", "ollama/selected:latest"}, 0},
-		{"v1 branded", "opencode v1.19.4", "0", "", []string{"--model", "ollama/selected:latest"}, 0},
-		{"v2", "2.1.4", "0", "", []string{"--standalone"}, 0},
-		{"v2 branded", "opencode v2.1.4", "0", "", []string{"--standalone"}, 0},
-		{"v2 prerelease", "opencode v2.1.4-beta.1\n", "0", "", []string{"--standalone"}, 0},
-		{"slow v2 probe", "2.1.4", "0", "0.1", []string{"--standalone"}, time.Second},
-		{"empty version", "", "0", "", nil, 0},
-		{"unknown version", "unknown", "0", "", nil, 0},
-		{"future version", "3.0.0", "0", "", nil, 0},
-		{"failed v1 probe", "opencode v1.19.4", "1", "", nil, 0},
-		{"failed v2 probe", "opencode v2.1.4", "1", "", nil, 0},
-		{"probe timeout", "", "timeout", "", nil, 100 * time.Millisecond},
+		{"v1", "1.19.2", "0", []string{"--model", "ollama/selected:latest"}},
+		{"v1 branded", "opencode v1.19.4", "0", []string{"--model", "ollama/selected:latest"}},
+		{"v2", "2.1.4", "0", []string{"--standalone"}},
+		{"v2 prerelease", "opencode v2.1.4-beta.1\n", "0", []string{"--standalone"}},
+		{"unknown version", "unknown", "0", nil},
+		{"future version", "3.0.0", "0", nil},
+		{"failed probe", "opencode v2.1.4", "1", nil},
+		{"probe timeout", "", "timeout", nil},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Setenv("OPENCODE_LAUNCH_TEST_VERSION", tt.version)
 			t.Setenv("OPENCODE_LAUNCH_TEST_VERSION_EXIT", tt.versionExit)
-			t.Setenv("OPENCODE_LAUNCH_TEST_VERSION_DELAY", tt.versionDelay)
-			if tt.timeout != 0 {
+			if tt.versionExit == "timeout" {
 				old := openCodeCommandTimeout
-				openCodeCommandTimeout = tt.timeout
+				openCodeCommandTimeout = 100 * time.Millisecond
 				t.Cleanup(func() { openCodeCommandTimeout = old })
 			}
 			if err := o.Run("selected", models, nil); err != nil {

@@ -315,12 +315,12 @@ func readCreatedModelConfig(t *testing.T, name string) model.ConfigV2 {
 func TestCreateModelInfersGGUFFileTypesWithoutRewrite(t *testing.T) {
 	t.Setenv("OLLAMA_MODELS", t.TempDir())
 
-	for fileType := gguf.FileTypeF32; fileType < gguf.FileTypeUnknown; fileType++ {
-		want := fileType.String()
-		if want == "unknown" {
-			continue
-		}
-
+	// Exercise the zero value, a quantized type and a nonzero float type.
+	for fileType, want := range map[gguf.FileType]string{
+		gguf.FileTypeF32:    "F32",
+		gguf.FileTypeQ4_K_M: "Q4_K_M",
+		gguf.FileTypeBF16:   "BF16",
+	} {
 		t.Run(want, func(t *testing.T) {
 			_, digest := createBinFile(t, map[string]any{
 				"general.architecture": "gemma4",

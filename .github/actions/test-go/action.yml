@@ -37,7 +37,7 @@ runs:
           # Keep scheduling, request handling, subprocesses and transfers
           # under the detector. Avoid repeating the model and parser suites.
           time go test -race -count=1 ./server ./cmd/launch ./llm ./transfer \
-            ./internal/proxy ./manifest ./middleware ./mlx/mlxthread/... ./mlxrunner
+            ./internal/proxy ./manifest ./middleware ./mlx/mlxthread/... ./mlxrunner ./mlxrunner/tokenizer
         elif [[ "$RUNNER_OS" == Linux ]]; then
           # Run the portable suite once, starting long packages first.
           time go test -count=1 ./server ./cmd/launch ./...
