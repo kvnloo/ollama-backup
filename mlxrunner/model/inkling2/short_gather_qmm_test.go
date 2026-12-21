@@ -35,9 +35,14 @@ func packedTestBank(random *rand.Rand, nvfp4 bool, experts, channels, width int,
 		perWord, group, keep = 4, 32, ^uint32(0x40404040)
 	}
 	seed := random.Uint32()
-	words := hashedWords(seed, experts*channels*width/perWord).BitwiseAnd(uint32Scalar(keep))
-	blocks := hashedWords(seed+1, experts*channels*width/group).Remainder(uint32Scalar(span)).Add(uint32Scalar(base))
-	return words.Reshape(experts, channels, width/perWord), blocks.AsType(mlx.DTypeUint8).Reshape(experts, channels, width/group)
+	// Keep only the packed bank. The hash intermediates can each be as
+	// large as the entire weight tensor.
+	bank := mlx.ScopedArrays(func() []*mlx.Array {
+		words := hashedWords(seed, experts*channels*width/perWord).BitwiseAnd(uint32Scalar(keep))
+		blocks := hashedWords(seed+1, experts*channels*width/group).Remainder(uint32Scalar(span)).Add(uint32Scalar(base))
+		return []*mlx.Array{words.Reshape(experts, channels, width/perWord), blocks.AsType(mlx.DTypeUint8).Reshape(experts, channels, width/group)}
+	})
+	return bank[0], bank[1]
 }
 
 // hashedWords returns n pseudo-random uint32 words: a multiply-xorshift hash
