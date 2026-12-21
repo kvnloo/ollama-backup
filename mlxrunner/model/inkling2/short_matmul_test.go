@@ -27,38 +27,29 @@ func TestShortProductTiles(t *testing.T) {
 	}
 }
 
+// Three rows leave the kernel's four-row tile partly filled.
+// TestRouterLogitsRowStable checks a full eight-row tile and each row alone.
 func TestShortMatmul(t *testing.T) {
-	for name, weightType := range map[string]mlx.DType{"bf16": mlx.DTypeBFloat16, "f32": mlx.DTypeFloat32} {
-		t.Run(name, func(t *testing.T) {
-			withMLXThread(t, func(t *mlxtest.T) {
-				if !mlx.MetalIsAvailable() {
-					t.Skip("requires Metal")
-				}
-				// Exercise a partial four-row tile. TestFusedShortMatmulRows
-				// checks a full eight-row tile and the nine-row fallback.
-				const rows, width, columns = 3, 520, 100
-				w := patternArray(weightType, []int{columns, width}, 0, 0.01, 7, 97)
-				x := patternArray(mlx.DTypeBFloat16, []int{rows, width}, 0.1, 0.02, 11, 89)
-				all := shortMatmul(x, w)
-				if all == nil {
-					t.Fatal("kernel did not run")
-				}
-				got := all.AsType(mlx.DTypeFloat32).Floats()
-				for m := range rows {
-					// A one-row product is a matrix-vector product with an FP32 reduction.
-					row := x.Slice(mlx.Slice(m, m+1), mlx.Slice())
-					alone := shortMatmul(row, w).AsType(mlx.DTypeFloat32).Floats()
-					want := row.AsType(mlx.DTypeFloat32).Matmul(w.AsType(mlx.DTypeFloat32).Transpose(1, 0)).Floats()
-					for n := range columns {
-						if alone[n] != got[m*columns+n] {
-							t.Fatalf("row %d column %d depends on the other rows: %g vs %g", m, n, alone[n], got[m*columns+n])
-						}
-						if math.Abs(float64(alone[n]-want[n])) > 1e-2*math.Abs(float64(want[n]))+1e-4 {
-							t.Fatalf("row %d column %d = %g, want %g", m, n, alone[n], want[n])
-						}
-					}
-				}
-			})
-		})
-	}
+	withMLXThread(t, func(t *mlxtest.T) {
+		if !mlx.MetalIsAvailable() {
+			t.Skip("requires Metal")
+		}
+		const rows, width, columns = 3, 3072, 100
+		w := patternArray(mlx.DTypeBFloat16, []int{columns, width}, 0, 0.01, 7, 97)
+		x := patternArray(mlx.DTypeBFloat16, []int{rows, width}, 0.1, 0.02, 11, 89)
+		if shortMatmul(mlx.Zeros(mlx.DTypeBFloat16, 9, width), w) != nil {
+			t.Fatal("selected the short product for nine rows")
+		}
+		product := shortMatmul(x, w)
+		if product == nil {
+			t.Fatal("kernel did not run")
+		}
+		got := product.AsType(mlx.DTypeFloat32).Floats()
+		want := x.AsType(mlx.DTypeFloat32).Matmul(w.AsType(mlx.DTypeFloat32).Transpose(1, 0)).Floats()
+		for i := range want {
+			if math.Abs(float64(got[i]-want[i])) > 1e-2*math.Abs(float64(want[i]))+1e-4 {
+				t.Fatalf("row %d column %d = %g, want %g", i/columns, i%columns, got[i], want[i])
+			}
+		}
+	})
 }

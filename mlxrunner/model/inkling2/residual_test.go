@@ -70,14 +70,14 @@ func TestMixNormMatchesSeparateNorm(t *testing.T) {
 				state := residualTestStream(rng, sh[0], sh[1], width)
 				query := draftTestValues(rng, 1, width)
 				weight := mlx.AddScalar(draftTestValues(rng, 0.1, width).AsType(mlx.DTypeFloat32), 1)
+				sources := append(slices.Clone(state.blocks), state.partial)
+				fused := blockResidualMixNorm(sources, query, weight, residualEpsilon, cfg.NormEps)
+				if fused == nil {
+					t.Skip("the normalizing residual mixer does not run on this device")
+				}
 				got := state.mixNorm(query, weight, cfg)
 				requireIdentical(t, name, got, modelRMS(state.mix(query, true), weight, cfg.NormEps))
-				sources := append(slices.Clone(state.blocks), state.partial)
-				if fused := blockResidualMixNorm(sources, query, weight, residualEpsilon, cfg.NormEps); fused != nil {
-					requireIdentical(t, name+" fused mixer", got, fused)
-				} else {
-					t.Logf("%s: the normalizing residual mixer declines on this device", name)
-				}
+				requireIdentical(t, name+" fused mixer", got, fused)
 			})
 		}
 	})

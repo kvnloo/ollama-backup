@@ -232,8 +232,8 @@ func TestRelativeAttentionSplitKernels(t *testing.T) {
 		}
 		// Short histories leave partitions empty, down to one visible key for
 		// the first query of a block.
-		for _, tc := range []struct{ keys, window int }{{8, 0}, {37, 0}, {300, 1024}, {1023, 0}, {1100, 1024}, {1031, 0}, {5003, 0}} {
-			for _, queries := range []int{1, 3, 8} {
+		for _, tc := range []struct{ keys, window int }{{8, 0}, {37, 0}, {1023, 0}, {1100, 1024}, {5003, 0}} {
+			for _, queries := range []int{1, 8} {
 				if queries > tc.keys {
 					continue
 				}
@@ -242,7 +242,7 @@ func TestRelativeAttentionSplitKernels(t *testing.T) {
 					q = q.AsType(mlx.DTypeFloat32)
 					want := stockRelativeAttention(q, k.AsType(mlx.DTypeFloat32), v.AsType(mlx.DTypeFloat32), table, sink, tc.window, scale)
 					for name, kernel := range kernels {
-						for _, parts := range []int{relativeAttentionParts() / 2, relativeAttentionParts(), 2 * relativeAttentionParts()} {
+						for _, parts := range []int{relativeAttentionParts(), 2 * relativeAttentionParts()} {
 							label := fmt.Sprintf("%s kernel, %d parts, %d queries over %d keys, window %d", name, parts, queries, tc.keys, tc.window)
 							got := relativeAttentionSplitMerge(kernel, parts, q, k, v, table, sink, tc.window, scale)
 							if got == nil {

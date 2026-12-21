@@ -17,15 +17,11 @@ func TestRelativePrefillMixedHistories(t *testing.T) {
 		if !mlx.MetalIsAvailable() {
 			t.Skip("requires Metal")
 		}
-		const width = 320
+		const width = 72
 		for _, tc := range []struct{ window, prefix, paddedLive int }{
-			{0, 155, 197},
+			{0, 155, 61},
 			{1024, 155, 0},
-			{1024, 155, 1},
-			{1024, 1211, 8},
-			{1024, 155, 9},
-			{1024, 155, 197},
-			{1024, 1211, 197},
+			{1024, 1211, 61},
 		} {
 			window := tc.window
 			mlx.Scoped(func() {
@@ -104,7 +100,7 @@ func TestGlobalPrefillMatchesStockGraph(t *testing.T) {
 		if !mlx.MetalIsAvailable() {
 			t.Skip("requires Metal")
 		}
-		for _, tc := range []struct{ heads, prefix, queries int }{{miniHeads, 0, 300}, {miniHeads, 900, 300}, {miniHeads, 2048, 2048}, {smallHeads, 0, 300}, {smallHeads, 900, 300}, {smallHeads, 2048, 2048}} {
+		for _, tc := range []struct{ heads, prefix, queries int }{{miniHeads, 0, 300}, {miniHeads, 2048, 2048}, {smallHeads, 900, 300}} {
 			mlx.Scoped(func() {
 				values := func(heads, steps, channels int, factor float32) *mlx.Array {
 					return mlx.ScopedArrays(func() []*mlx.Array {

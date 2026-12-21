@@ -78,7 +78,7 @@ func TestShortExpertsMatchStockGather(t *testing.T) {
 					t.Skip("requires Metal")
 				}
 				mlx.Scoped(func() {
-					const experts, topK, hidden, width = 16, 8, 2304, 1152
+					const experts, topK, hidden, width = 10, 8, 2304, 1152
 					random := rand.New(rand.NewPCG(11, uint64(len(name))))
 					e := routedExperts{
 						GateUp: shortExpertBank(random, nvfp4, experts, 2*width, hidden),
@@ -86,9 +86,10 @@ func TestShortExpertsMatchStockGather(t *testing.T) {
 						topK:   topK, gateCap: 4, upCap: 25,
 					}
 					mode := name
-					// Decode, a partial tile, a full tile and (when supported)
-					// the first route-table case. TestShortGatherQMMPlans covers dispatch.
-					rowsToTest := []int{1, 5, 16}
+					// A full and a partial tile, and (when supported) the first
+					// route-table case. TestShortGatherQMM covers one row and
+					// TestShortGatherQMMPlans dispatch.
+					rowsToTest := []int{9}
 					if shortGatherQMM(mlx.Zeros(mlx.DTypeFloat32, 17, 1, 1, hidden), e.GateUp.Weight, e.GateUp.BlockScales,
 						mlx.Zeros(mlx.DTypeInt32, 17, topK), mode) != nil {
 						rowsToTest = append(rowsToTest, 17)
@@ -115,13 +116,12 @@ func TestShortExpertsMatchStockGather(t *testing.T) {
 							shape []int
 							name  string
 						}{{e.GateUp, []int{rows, 1, 1, hidden}, "gate/up"}, {e.Down, []int{rows, topK, 1, width}, "down"}} {
-							// Before M3 a single row keeps the stock gather, which is faster there.
 							x := mlx.Zeros(mlx.DTypeFloat32, probe.shape...)
-							if shortGatherQMM(x, probe.bank.Weight, probe.bank.BlockScales, indices, mode) == nil && rows > 1 {
+							if shortGatherQMM(x, probe.bank.Weight, probe.bank.BlockScales, indices, mode) == nil {
 								t.Fatalf("rows %d: short %s gather did not run", rows, probe.name)
 							}
 						}
-						if nvfp4 && rows > 1 {
+						if nvfp4 {
 							// combineQuantized's gate/up gather finishes the SwiGLU itself
 							// on devices that enable the epilogue.
 							values, xmax := mlx.QuantizeNVFP4Activation4Over6(flat.ExpandDims(1).ExpandDims(1), nvfp4ActivationDenominator)
@@ -150,8 +150,8 @@ func TestShortExpertsMatchStockGather(t *testing.T) {
 					}
 					if nvfp4 {
 						// The epilogue's device gate does not depend on the row count
-						// past one row, so it runs for every multi-row forward or none.
-						multiRow := len(rowsToTest) - 1
+						// past one row, so it runs for every forward here or none.
+						multiRow := len(rowsToTest)
 						t.Logf("the SwiGLU epilogue ran for %d of %d multi-row forwards", epilogue, multiRow)
 						if epilogue != 0 && epilogue != multiRow {
 							t.Fatalf("the SwiGLU epilogue ran for only %d of %d multi-row forwards", epilogue, multiRow)

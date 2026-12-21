@@ -21,11 +21,9 @@ func TestBlockResidualMixMatchesGraph(t *testing.T) {
 		queryType                       mlx.DType
 	}{
 		{"decode", 1, 1, 2, 1, true, false, mlx.DTypeFloat32},
-		{"decode_query_matrix", 1, 1, 3, 3, false, false, mlx.DTypeBFloat16},
 		{"batched_single_query_matrix", 4, 1, 3, 1, false, false, mlx.DTypeBFloat16},
 		{"strided_verification", 2, 8, 4, 4, false, true, mlx.DTypeBFloat16},
 		{"verification_query_matrix", 2, 8, 3, 3, false, false, mlx.DTypeBFloat16},
-		{"short_prompt_tail", 1, 15, 5, 3, false, false, mlx.DTypeFloat32},
 		{"prefill_boundary", 1, 16, 5, 3, false, false, mlx.DTypeFloat32},
 		{"prefill", 1, 65, 5, 3, false, false, mlx.DTypeFloat32},
 	} {

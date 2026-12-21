@@ -54,7 +54,7 @@ func TestInklingNVFP4HybridProjections(t *testing.T) {
 								ids[i*73%len(ids)] = expert
 							}
 						} else {
-							ids = shortGatherRoutes(random, tc.name, rows, topK, 128).Ints()
+							ids = shortGatherRoutes(random, tc.name, rows, topK, 128).AsType(mlx.DTypeInt32).Ints()
 						}
 						if tc.strided {
 							ids[32], ids[len(ids)-1] = -1, 128

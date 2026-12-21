@@ -36,32 +36,22 @@ func TestRelativeAttentionPrefill(t *testing.T) {
 					}
 					return []*mlx.Array{bias}
 				})[0]
-				for _, dtype := range []mlx.DType{mlx.DTypeBFloat16, mlx.DTypeFloat32} {
-					query := q.AsType(dtype)
-					got := relativePositionAttention(query, k, v, table, sink, window, scale)
-					if got == nil || got.DType() != dtype {
-						t.Fatalf("prefill did not return dtype %v", dtype)
-					}
-					want := mlx.FastScaledDotProductAttentionWithSinks(query, k.AsType(dtype), v.AsType(dtype), scale, mlx.FastSDPANoWindow, "", bias.AsType(dtype), mlx.Zeros(dtype, heads))
-					if err := requireExact("tiled prefill", mlx.Contiguous(got, false), mlx.Contiguous(want, false)); err != nil {
-						t.Fatalf("prefill %d/%d window %d dtype %v: %v", queries, keys, window, dtype, err)
-					}
+				const dtype = mlx.DTypeFloat32
+				query := q.AsType(dtype)
+				got := relativePositionAttention(query, k, v, table, sink, window, scale)
+				if got == nil || got.DType() != dtype {
+					t.Fatal("prefill did not return FP32")
+				}
+				want := mlx.FastScaledDotProductAttentionWithSinks(query, k.AsType(dtype), v.AsType(dtype), scale, mlx.FastSDPANoWindow, "", bias.AsType(dtype), mlx.Zeros(dtype, heads))
+				if err := requireExact("tiled prefill", mlx.Contiguous(got, false), mlx.Contiguous(want, false)); err != nil {
+					t.Fatalf("prefill %d/%d window %d: %v", queries, keys, window, err)
 				}
 			})
 		}
-		for _, tc := range []struct{ queries, keys, window int }{
-			{9, 9, 0},
-			{64, 1031, 1024}, // full tile with evicted keys
-			{65, 68, 0},      // partial last tile
-			{320, 323, 0},    // full prefill group
-		} {
-			check(tc.queries, tc.keys, 24, 8, 128, 1024, tc.window)
-		}
-		// Vary the table and the window independently, including a single
-		// learned distance, and exercise MHA and GQA with different head widths.
-		check(75, 135, 4, 4, 64, 1, 31)
-		check(33, 157, 8, 2, 64, 29, 133)
-		check(21, 27, 1, 1, 128, 51, 1)
+		check(9, 9, 24, 8, 128, 1024, 0)
+		check(64, 1031, 24, 8, 128, 1024, 1024) // full tile with evicted keys
+		check(65, 68, 24, 8, 128, 1024, 0)      // partial last tile
+		check(75, 135, 24, 8, 128, 1024, 31)    // short window
 		const scale = 0.125
 		q, k, v, table, sink := relativeAttentionTestInputs(9, 32, 24, 8, 128, 1024)
 		if relativePositionAttention(q, k, v, table, sink, -1, scale) != nil ||

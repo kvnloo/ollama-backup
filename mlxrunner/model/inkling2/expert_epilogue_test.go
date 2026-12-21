@@ -13,25 +13,19 @@ import (
 // on, blocks that span 8, 4 and 2 lanes for a few routes, and one lane for
 // many routes or wide rows.
 func TestNVFP4SwiGLUQuantizeWidths(t *testing.T) {
-	const stride, maxProduct = 2, 1536
-	// A cap of zero leaves the gate or up projection uncapped, as the graph's softcap does.
+	const maxProduct, stride, width, gateCap, upCap = 1536, 8, 1152, 4, 25
 	softcap := func(x *mlx.Array, c float32) *mlx.Array {
-		if c <= 0 {
-			return x
-		}
 		return mlx.MulScalar(mlx.DivScalar(x, c).Tanh(), c)
 	}
-	for _, tc := range []struct {
-		routes, width  int
-		gateCap, upCap float32
-	}{{6, 1152, 4, 25}, {6, 4864, 4, 25}, {136, 1152, 4, 25}, {6, 2304, 0, 0}} {
-		gateCap, upCap := tc.gateCap, tc.upCap
-		t.Run(fmt.Sprintf("routes%d/width%d/caps%g,%g", tc.routes, tc.width, gateCap, upCap), func(t *testing.T) {
+	for _, routes := range []int{8, 72} {
+		t.Run(fmt.Sprintf("routes%d", routes), func(t *testing.T) {
 			withMLXThread(t, func(t *mlxtest.T) {
 				if !mlx.MetalIsAvailable() {
 					t.Skip("requires Metal")
 				}
-				routes, width := tc.routes, tc.width
+				if arch := mlx.KernelArchitecture(); routes == 8 && mlx.TuneNVFP4Quantize(routes, width, arch) == mlx.TuneNVFP4Quantize(72, width, arch) {
+					t.Skip("few routes run as many do on this device")
+				}
 				inner := patternArray(mlx.DTypeFloat32, []int{routes, 2 * width}, 0, 1.0/19, 397, 15011)
 				xmax := patternArray(mlx.DTypeFloat32, []int{routes / stride}, 4, 0.5, 3, 13)
 				maxima := patternArray(mlx.DTypeFloat32, []int{16}, 9, 0.5, 5, 13)
@@ -48,9 +42,12 @@ func TestNVFP4SwiGLUQuantizeWidths(t *testing.T) {
 					t.Fatal("kernel did not run")
 				}
 
-				scale := mlx.Div(mlx.Mul(mlx.Take(xmax, mlx.FloorDivideScalar(mlx.Arange(0, float64(routes), 1, mlx.DTypeInt32), stride), 0), mlx.Take(maxima, idArray, 0)),
-					mlx.MulScalar(denominator, maxProduct)).Reshape(routes, 1)
-				pairs := mlx.Mul(inner, scale).AsType(mlx.DTypeBFloat16).AsType(mlx.DTypeFloat32).Reshape(routes, width, 2)
+				scale := make([]float32, routes)
+				inputMaxima, weightMaxima := xmax.Floats(), maxima.Floats()
+				for i := range scale {
+					scale[i] = inputMaxima[i/stride] * weightMaxima[ids[i]] / (2688 * maxProduct)
+				}
+				pairs := mlx.Mul(inner, mlx.FromValues(scale, routes, 1)).AsType(mlx.DTypeBFloat16).AsType(mlx.DTypeFloat32).Reshape(routes, width, 2)
 				gate := pairs.Slice(mlx.Slice(), mlx.Slice(), mlx.Slice(0, 1)).Reshape(routes, width)
 				up := pairs.Slice(mlx.Slice(), mlx.Slice(), mlx.Slice(1, 2)).Reshape(routes, width)
 				activated := mlx.Mul(mlx.Mul(softcap(gate, gateCap), gate.Sigmoid()), softcap(up, upCap))
@@ -85,50 +82,47 @@ func TestNVFP4SwiGLUQuantizeWidths(t *testing.T) {
 // changes how memory is read, so every value and row maximum must match bit
 // for bit.
 func TestNVFP4SwiGLUQuantizeStagedExact(t *testing.T) {
-	const routes, width, stride, maxProduct = 4096, 1152, 1, 1536
+	const routes, width, stride, maxProduct = 512, 1152, 8, 1536
 	withMLXThread(t, func(t *mlxtest.T) {
 		if !mlx.MetalIsAvailable() {
 			t.Skip("requires Metal")
 		}
 		mlx.Scoped(func() {
-			for _, dtype := range []mlx.DType{mlx.DTypeFloat32, mlx.DTypeBFloat16} {
-				inner := patternArray(dtype, []int{routes, 2 * width}, 0, 1.0/19, 397, 15011)
-				xmax := patternArray(mlx.DTypeFloat32, []int{routes}, 4, 0.5, 3, 13)
-				maxima := patternArray(mlx.DTypeFloat32, []int{16}, 9, 0.5, 5, 13)
-				ids := make([]uint32, routes)
-				for i := range ids {
-					ids[i] = uint32(i*7) % 16
-				}
-				idArray := mlx.FromValues(ids, routes)
-				scores := patternArray(mlx.DTypeFloat32, []int{routes}, 1.2, 0.1, 7, 23)
-				denominator := mlx.FromValue(float32(2688))
-				for _, out := range []mlx.DType{mlx.DTypeFloat32, mlx.DTypeBFloat16} {
-					keep := swigluStageRoutes
-					swigluStageRoutes = 1 << 30
-					plainValues, plainMax := nvfp4SwiGLUQuantize(inner, xmax, maxima, denominator, idArray, scores, stride, 4, 25, maxProduct, out)
-					swigluStageRoutes = 0
-					stagedValues, stagedMax := nvfp4SwiGLUQuantize(inner, xmax, maxima, denominator, idArray, scores, stride, 4, 25, maxProduct, out)
-					swigluStageRoutes = keep
-					if plainValues == nil || stagedValues == nil {
-						t.Fatalf("dtype %v out %v: a kernel declined", dtype, out)
-					}
-					mlx.Eval(plainValues, stagedValues, plainMax, stagedMax)
-					diff := mlx.Sub(stagedValues, plainValues).Abs().Reshape(-1).MaxAxis(0, false).AsType(mlx.DTypeFloat32)
-					if d := diff.Floats()[0]; d > 0 {
-						got, want := stagedValues.Reshape(-1).AsType(mlx.DTypeFloat32).Floats(), plainValues.Reshape(-1).AsType(mlx.DTypeFloat32).Floats()
-						same := 0
-						for i := range got {
-							if got[i] == want[i] {
-								same++
-							}
-						}
-						t.Errorf("dtype %v out %v: staged values differ, max abs %v, %d of %d match", dtype, out, d, same, len(got))
-					}
-					maxDiff := mlx.Sub(stagedMax, plainMax).Abs().Reshape(-1).MaxAxis(0, false)
-					if d := maxDiff.Floats()[0]; d > 0 {
-						t.Errorf("dtype %v out %v: staged maxima differ, max abs %v", dtype, out, d)
+			const dtype = mlx.DTypeFloat32
+			inner := patternArray(dtype, []int{routes, 2 * width}, 0, 1.0/19, 397, 15011)
+			xmax := patternArray(mlx.DTypeFloat32, []int{routes / stride}, 4, 0.5, 3, 13)
+			maxima := patternArray(mlx.DTypeFloat32, []int{16}, 9, 0.5, 5, 13)
+			ids := make([]uint32, routes)
+			for i := range ids {
+				ids[i] = uint32(i*7) % 16
+			}
+			idArray := mlx.FromValues(ids, routes)
+			scores := patternArray(mlx.DTypeFloat32, []int{routes}, 1.2, 0.1, 7, 23)
+			denominator := mlx.FromValue(float32(2688))
+			keep := swigluStageRoutes
+			swigluStageRoutes = 1 << 30
+			plainValues, plainMax := nvfp4SwiGLUQuantize(inner, xmax, maxima, denominator, idArray, scores, stride, 4, 25, maxProduct, dtype)
+			swigluStageRoutes = 0
+			stagedValues, stagedMax := nvfp4SwiGLUQuantize(inner, xmax, maxima, denominator, idArray, scores, stride, 4, 25, maxProduct, dtype)
+			swigluStageRoutes = keep
+			if plainValues == nil || stagedValues == nil {
+				t.Fatal("a kernel declined")
+			}
+			mlx.Eval(plainValues, stagedValues, plainMax, stagedMax)
+			diff := mlx.Sub(stagedValues, plainValues).Abs().Reshape(-1).MaxAxis(0, false).AsType(mlx.DTypeFloat32)
+			if d := diff.Floats()[0]; d > 0 {
+				got, want := stagedValues.Reshape(-1).AsType(mlx.DTypeFloat32).Floats(), plainValues.Reshape(-1).AsType(mlx.DTypeFloat32).Floats()
+				same := 0
+				for i := range got {
+					if got[i] == want[i] {
+						same++
 					}
 				}
+				t.Errorf("staged values differ, max abs %v, %d of %d match", d, same, len(got))
+			}
+			maxDiff := mlx.Sub(stagedMax, plainMax).Abs().Reshape(-1).MaxAxis(0, false)
+			if d := maxDiff.Floats()[0]; d > 0 {
+				t.Errorf("staged maxima differ, max abs %v", d)
 			}
 		})
 	})

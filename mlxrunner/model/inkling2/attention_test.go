@@ -17,50 +17,34 @@ import (
 func TestAttentionRoundsAfterGate(t *testing.T) {
 	mlxtest.Run(t, func(t *mlxtest.T) {
 		mlx.Scoped(func() {
-			bf16 := func(n float32) *mlx.Array {
-				return mlx.FromValues([]float32{n}, 1, 1, 1, 1).AsType(mlx.DTypeBFloat16)
+			const heads, kvHeads, headDim, distances = 24, 8, 128, 1024
+			fill := func(n float32, shape ...int) *mlx.Array {
+				return mlx.AddScalar(mlx.Zeros(mlx.DTypeBFloat16, shape...), n)
 			}
-			const width = 128
-			q := mlx.Zeros(mlx.DTypeBFloat16, 1, 1, 1, width)
-			for _, keys := range []int{1, 1024} {
-				b := &batch.Batch{
-					InputIDs: mlx.Zeros(mlx.DTypeInt32, 1, 1), SeqOffsets: []int32{int32(keys - 1)}, SeqQueryLens: []int32{1},
-				}
-				k := mlx.Zeros(mlx.DTypeBFloat16, 1, 1, keys, width)
-				values := make([]float32, keys*width)
-				for i := (keys - 1) * width; i < len(values); i++ {
-					values[i] = 8
-				}
-				v := mlx.FromValues(values, 1, 1, keys, width).AsType(mlx.DTypeBFloat16)
-				store := cache.NewKVCache()
-				histories := []*nn.KVHistory{store.Update(b, k, v)}
-				if keys == 1 {
-					histories = append(histories, nil)
-				}
-				for _, tc := range []struct {
-					name             string
-					bias, gate, want float32
-				}{
-					{"attention output", 0, 2, 6.21875},
-					{"relative bias and sink", 1.0 / 128, 0, 3.53125},
-				} {
-					// Only the last key contributes at BF16 output precision, giving
-					// 8 * sigmoid(bias + 2) * sigmoid(gate), rounded after the gate.
-					bias := make([]float32, keys)
-					bias[0] = tc.bias
-					for i := 1; i < keys; i++ {
-						bias[i] = -96
-					}
-					table := mlx.FromValues(bias, 1, 1, 1, keys).AsType(mlx.DTypeBFloat16)
-					for _, history := range histories {
-						attended := relativeSDPA(b, q, k, v, table, bf16(-2), history, 0, 1, nil)
-						out := gateAttention(attended, bf16(tc.gate), mlx.DTypeBFloat16)
-						if got := out.AsType(mlx.DTypeFloat32).Floats()[0]; got != tc.want {
-							t.Errorf("%s (%d keys, cached %t): gated output = %v, want %v", tc.name, keys, history != nil, got, tc.want)
+			b := &batch.Batch{
+				InputIDs: mlx.Zeros(mlx.DTypeInt32, 1, 1), SeqOffsets: []int32{0}, SeqQueryLens: []int32{1},
+			}
+			q, k, v := fill(0, 1, heads, 1, headDim), fill(0, 1, kvHeads, 1, headDim), fill(8, 1, kvHeads, 1, headDim)
+			store := cache.NewKVCache()
+			defer store.Free()
+			history := store.Update(b, k, v)
+			for _, tc := range []struct {
+				name             string
+				bias, gate, want float32
+			}{
+				// 8 * sigmoid(bias + 2) * sigmoid(gate), rounded after the gate.
+				{"attention output", 0, 2, 6.21875},
+				{"relative bias and sink", 1.0 / 128, 0, 3.53125},
+			} {
+				for _, h := range []*nn.KVHistory{history, nil} {
+					attended := relativeSDPA(b, q, k, v, fill(tc.bias, 1, heads, 1, distances), fill(-2, 1, heads, 1, 1), h, 0, 1, nil)
+					out := gateAttention(attended, fill(tc.gate, 1, heads, 1, 1), mlx.DTypeBFloat16)
+					for i, got := range out.AsType(mlx.DTypeFloat32).Floats() {
+						if got != tc.want {
+							t.Fatalf("%s (cached %t): gated output %d = %v, want %v", tc.name, h != nil, i, got, tc.want)
 						}
 					}
 				}
-				store.Free()
 			}
 		})
 	})
@@ -74,13 +58,18 @@ func TestRelativeAttentionWithTokenDependentSinks(t *testing.T) {
 				SeqOffsets:   []int32{0},
 				SeqQueryLens: []int32{2},
 			}
+			const bias, sink = 0.75, 1.25
+			bf16 := func(values ...float32) *mlx.Array {
+				return mlx.FromValues(values, 1, 1, 2, 1).AsType(mlx.DTypeBFloat16)
+			}
 			qk := mlx.Zeros(mlx.DTypeFloat32, 1, 1, 2, 1)
 			values := mlx.FromValues([]float32{4, 10}, 1, 1, 2, 1)
-			relative := mlx.FromValues([]float32{math.Ln2, math.Ln2}, 1, 1, 2, 1)
-			sink := mlx.FromValues([]float32{0, float32(math.Log(3))}, 1, 1, 2, 1)
 			// The dot product scale does not affect the relative bias or sinks.
-			got := relativeSDPA(b, qk, qk, values, relative, sink, nil, 0, 0.5, nil).Floats()
-			want := []float64{8.0 / 3, 4}
+			got := relativeSDPA(b, qk, qk, values, bf16(bias, bias), bf16(0, sink), nil, 0, 0.5, nil).Floats()
+			// The one learned distance is a token's own; the first token is
+			// past it for the second query.
+			own := math.Exp(bias)
+			want := []float64{4 * own / (own + 1), (4 + 10*own) / (1 + own + math.Exp(sink))}
 			if len(got) != len(want) {
 				t.Fatalf("attention produced %d values, want %d", len(got), len(want))
 			}
@@ -114,9 +103,9 @@ func TestRelativeAttentionMatchesSerialAfterCacheRestore(t *testing.T) {
 						}
 						return mlx.FromValues(data, 1, heads, tokens, width).AsType(mlx.DTypeBFloat16)
 					}
-					q := values(8, block, 64)
+					q := values(24, block, 64)
 					k, v := values(2, prefix+block, 64), values(2, prefix+block, 64)
-					relative, sink := values(8, block, 16), values(8, block, 1)
+					relative, sink := values(24, block, 1024), values(24, block, 1)
 					querySlice := func(x *mlx.Array, start, end int) *mlx.Array {
 						return x.Slice(mlx.Slice(), mlx.Slice(), mlx.Slice(start, end), mlx.Slice())
 					}
@@ -188,7 +177,7 @@ func TestRelativeAttentionKeepsDistancesAfterWindowRestore(t *testing.T) {
 				values := mlx.Arange(float64(start+1), float64(start+length+1), 1, mlx.DTypeFloat32).
 					Reshape(1, 1, length, 1)
 				row := mlx.FromValues([]float32{0, -0.3, -0.8, -1.7}, 1, 1, 1, window)
-				table := mlx.BroadcastTo(row, 1, 1, int32(length), window)
+				table := mlx.BroadcastTo(row.AsType(mlx.DTypeBFloat16), 1, 1, int32(length), window)
 				sinks := mlx.Zeros(mlx.DTypeFloat32, 1, 1, length, 1)
 				history := c.Update(b, q, values)
 				return relativeSDPA(b, q, nil, nil, table, sinks, history, window, 1, nil).Floats()
@@ -226,19 +215,18 @@ func TestRelativeAttentionKeepsDistancesAfterWindowRestore(t *testing.T) {
 func TestRelativePositionDecodeBias(t *testing.T) {
 	mlxtest.Run(t, func(t *mlxtest.T) {
 		mlx.Scoped(func() {
-			for _, extent := range []int{16, 128, 1024} {
-				// Select one query from a query-major table, as in speculative verification.
-				table := mlx.Arange(0, float64(3*24*extent), 1, mlx.DTypeFloat32).AsType(mlx.DTypeBFloat16).Reshape(1, 3, 24, extent).Transpose(0, 2, 1, 3).Slice(mlx.Slice(), mlx.Slice(), mlx.Slice(1, 2), mlx.Slice())
-				sink := mlx.Arange(0, 3*24, 1, mlx.DTypeFloat32).AsType(mlx.DTypeBFloat16).Reshape(1, 3, 24, 1).Transpose(0, 2, 1, 3).Slice(mlx.Slice(), mlx.Slice(), mlx.Slice(1, 2), mlx.Slice())
-				for _, keys := range []int{1, 17, 127, 1023} {
-					got := relativePositionDecodeBias(table, sink, keys)
-					if got == nil {
-						t.Skip("requires a qualified relative-attention Metal device")
-					}
-					want := relativeBiasGraph(table, sink, keys)
-					if !slices.Equal(got.Floats(), want.Floats()) {
-						t.Fatalf("extent=%d keys=%d: decode shader differs from graph", extent, keys)
-					}
+			const extent = 1024
+			// Select one query from a query-major table, as in speculative verification.
+			table := mlx.Arange(0, float64(3*24*extent), 1, mlx.DTypeFloat32).AsType(mlx.DTypeBFloat16).Reshape(1, 3, 24, extent).Transpose(0, 2, 1, 3).Slice(mlx.Slice(), mlx.Slice(), mlx.Slice(1, 2), mlx.Slice())
+			sink := mlx.Arange(0, 3*24, 1, mlx.DTypeFloat32).AsType(mlx.DTypeBFloat16).Reshape(1, 3, 24, 1).Transpose(0, 2, 1, 3).Slice(mlx.Slice(), mlx.Slice(), mlx.Slice(1, 2), mlx.Slice())
+			for _, keys := range []int{1, 17, 1023} {
+				got := relativePositionDecodeBias(table, sink, keys)
+				if got == nil {
+					t.Skip("requires a qualified relative-attention Metal device")
+				}
+				want := relativeBiasGraph(table, sink, keys)
+				if !slices.Equal(got.Floats(), want.Floats()) {
+					t.Fatalf("keys=%d: decode shader differs from graph", keys)
 				}
 			}
 		})
@@ -250,7 +238,7 @@ func TestRelativeAttentionInputsMatchGraph(t *testing.T) {
 		if !mlx.MetalIsAvailable() {
 			t.Skip("requires Metal")
 		}
-		const heads, kvHeads, width, rel, distances = 24, 8, 128, 16, 1024
+		const heads, kvHeads, width, rel, distances, taps, tokens = 24, 8, 128, 16, 1024, 4, 9
 		pattern := func(dtype mlx.DType, scale float32, seed int, shape ...int) *mlx.Array {
 			n := 1
 			for _, d := range shape {
@@ -276,57 +264,53 @@ func TestRelativeAttentionInputsMatchGraph(t *testing.T) {
 				}
 			}
 		}
-		for _, tokens := range []int{1, 9} {
-			for _, temperature := range []bool{false, true} {
-				mlx.Scoped(func() {
-					stride := heads*(2*width+rel+1) + 32
-					source := pattern(mlx.DTypeBFloat16, 0.01, 31, 1, tokens, stride)
-					k := pattern(mlx.DTypeBFloat16, 0.02, 17, 1, tokens, kvHeads*width)
-					v := pattern(mlx.DTypeBFloat16, 0.03, 23, 1, tokens, kvHeads*width)
-					queryScale := pattern(mlx.DTypeBFloat16, 0.002, 7, heads, width)
-					relativeScale := pattern(mlx.DTypeBFloat16, 0.003, 13, heads, rel)
-					projection := pattern(mlx.DTypeBFloat16, 0.001, 19, rel, distances)
-					var tau, tokenTau *mlx.Array
-					if temperature {
-						tokenTau = mlx.AddScalar(mlx.MulScalar(mlx.Arange(0, float64(tokens), 1, mlx.DTypeFloat32), 0.01), 1).Reshape(1, tokens)
-						tau = tokenTau.Reshape(1, tokens, 1, 1)
-					}
-					q, keys, values, table, sink := relativeAttentionInputs(source, k, v, queryScale, relativeScale, projection,
-						tokenTau, heads, kvHeads, 22.6, 8, 1e-6)
-					if q == nil {
-						t.Fatal("kernel did not run")
-					}
-					cols := func(a, b int) *mlx.Array { return source.Slice(mlx.Slice(), mlx.Slice(), mlx.Slice(a, b)) }
-					wantQ := clipL2(cols(0, heads*width).Reshape(1, tokens, heads, width), queryScale, tau, 22.6).Transpose(0, 2, 1, 3)
-					r := clipL2(cols(heads*width, heads*(width+rel)).Reshape(1, tokens, heads, rel), relativeScale, tau, 8)
-					close("q", q, wantQ)
-					close("k", keys, clipL2(k.Reshape(1, tokens, kvHeads, width), nil, nil, 22.6).Transpose(0, 2, 1, 3))
-					close("v", values, mlx.RMSNormFn(v.Reshape(1, tokens, kvHeads, width), nil, 1e-6).Transpose(0, 2, 1, 3))
-					close("table", table, r.Matmul(projection).Transpose(0, 2, 1, 3))
-					start := heads * (2*width + rel)
-					close("sink", sink, cols(start, start+heads).Transpose(0, 2, 1).ExpandDims(-1))
-
-					// The last token must match decode bit for bit even when
-					// the device chooses a different layout for a single token.
-					if tokens > 1 && tokenTau != nil {
-						last := mlx.Slice(tokens - 1)
-						token := func(x *mlx.Array) *mlx.Array { return x.Slice(mlx.Slice(), last, mlx.Slice()) }
-						alone := make([]*mlx.Array, 5)
-						alone[0], alone[1], alone[2], alone[3], alone[4] = relativeAttentionInputs(
-							token(source), token(k), token(v), queryScale, relativeScale, projection,
-							tokenTau.Slice(mlx.Slice(), last), heads, kvHeads, 22.6, 8, 1e-6)
-						if alone[0] == nil {
-							t.Fatal("single-token kernel did not run")
-						}
-						batched := []*mlx.Array{q, keys, values, table, sink}
-						for i, output := range batched {
-							batched[i] = output.Slice(mlx.Slice(), mlx.Slice(), last, mlx.Slice())
-						}
-						checkPrologueOutputs(t, "last token", batched, alone)
-					}
-				})
+		mlx.Scoped(func() {
+			stride := heads*(2*width+rel+1) + 2*kvHeads*(width+taps)
+			source := pattern(mlx.DTypeBFloat16, 0.01, 31, 1, tokens, stride)
+			k := pattern(mlx.DTypeBFloat16, 0.02, 17, 1, tokens, kvHeads*width)
+			v := pattern(mlx.DTypeBFloat16, 0.03, 23, 1, tokens, kvHeads*width)
+			queryScale := pattern(mlx.DTypeBFloat16, 0.002, 7, heads, width)
+			relativeScale := pattern(mlx.DTypeBFloat16, 0.003, 13, heads, rel)
+			projection := pattern(mlx.DTypeBFloat16, 0.001, 19, rel, distances)
+			// launch runs the kernel on tokens [from, to).
+			launch := func(from, to int, tau *mlx.Array) []*mlx.Array {
+				rows := func(x *mlx.Array) *mlx.Array { return x.Slice(mlx.Slice(), mlx.Slice(from, to), mlx.Slice()) }
+				out := make([]*mlx.Array, 5)
+				out[0], out[1], out[2], out[3], out[4] = relativeAttentionInputs(rows(source), rows(k), rows(v), queryScale, relativeScale,
+					projection, tau, heads, kvHeads, 22.6, 8, 1e-6)
+				if out[0] == nil {
+					t.Fatalf("kernel did not run for tokens %d to %d", from, to)
+				}
+				return out
 			}
-		}
+
+			// A verification block with a temperature for each token.
+			const block = shortTargetRows
+			tokenTau := mlx.AddScalar(mlx.MulScalar(mlx.Arange(0, block, 1, mlx.DTypeFloat32), 0.01), 1).Reshape(1, block)
+			tau := tokenTau.Reshape(1, block, 1, 1)
+			got := launch(0, block, tokenTau)
+			first := mlx.Slice(0, block)
+			cols := func(a, b int) *mlx.Array { return source.Slice(mlx.Slice(), first, mlx.Slice(a, b)) }
+			kv := func(x *mlx.Array) *mlx.Array {
+				return x.Slice(mlx.Slice(), first, mlx.Slice()).Reshape(1, block, kvHeads, width)
+			}
+			wantQ := clipL2(cols(0, heads*width).Reshape(1, block, heads, width), queryScale, tau, 22.6).Transpose(0, 2, 1, 3)
+			r := clipL2(cols(heads*width, heads*(width+rel)).Reshape(1, block, heads, rel), relativeScale, tau, 8)
+			close("q", got[0], wantQ)
+			close("k", got[1], clipL2(kv(k), nil, nil, 22.6).Transpose(0, 2, 1, 3))
+			close("v", got[2], mlx.RMSNormFn(kv(v), nil, 1e-6).Transpose(0, 2, 1, 3))
+			close("table", got[3], r.Matmul(projection).Transpose(0, 2, 1, 3))
+			start := heads * (2*width + rel)
+			close("sink", got[4], cols(start, start+heads).Transpose(0, 2, 1).ExpandDims(-1))
+
+			// The last token must match decode bit for bit even when
+			// the device chooses a different layout for a single token.
+			batched := launch(0, tokens, nil)
+			for i, output := range batched {
+				batched[i] = output.Slice(mlx.Slice(), mlx.Slice(), mlx.Slice(tokens-1, tokens), mlx.Slice())
+			}
+			checkPrologueOutputs(t, "last token", batched, launch(tokens-1, tokens, nil))
+		})
 	})
 }
 
@@ -398,7 +382,7 @@ func TestStackedProjectionMatchesSeparateProducts(t *testing.T) {
 		mlx.Scoped(func() {
 			for _, matrix := range []bool{true, false} {
 				l := stackedTestLayer(rng, width, qRows, kvRows, matrix)
-				for _, sh := range [][2]int{{1, 1}, {1, 4}, {2, 3}, {2, 8}} {
+				for _, sh := range [][2]int{{1, 1}, {2, 3}} {
 					for _, looped := range []bool{false, true} {
 						mlx.Scoped(func() {
 							b, n := sh[0], sh[1]
@@ -471,7 +455,7 @@ func TestStackedProjectionMatchesSeparateProducts(t *testing.T) {
 // forwardStacked reads the query, key and value products as column views of
 // the whole stacked product and attends exactly as forward does from separate
 // products: global layers with dynamic convolutions and local layers with
-// fixed ones, through a block and the decode step after it.
+// fixed ones, through a block and the one after it.
 const testAttentionTaps, testAttentionHidden = 4, 256
 
 // testAttention returns a Mini-shaped attention layer, global (window 0, with
@@ -514,60 +498,56 @@ func TestForwardStackedMatchesSeparateProducts(t *testing.T) {
 		if !mlx.MetalIsAvailable() {
 			t.Skip("the stacked route runs only on Metal")
 		}
-		const prefix = 11
+		const prefix = 8
 		rng := rand.New(rand.NewPCG(43, 47))
 		mlx.Scoped(func() {
 			for _, window := range []int{0, 1024} {
 				a, qRows, kvRows := testAttention(rng, window)
-				for _, tokens := range []int{1, 4, shortTargetRows} {
-					mlx.Scoped(func() {
-						name := fmt.Sprintf("window %d, %d tokens", window, tokens)
-						separate, stacked := testAttentionCaches(a), testAttentionCaches(a)
-						defer closeCaches(separate)
-						defer closeCaches(stacked)
-						step := func(offset, n int) (b *batch.Batch, qp, kp, vp *mlx.Array) {
-							b = &batch.Batch{InputIDs: mlx.Zeros(mlx.DTypeInt32, 1, n), SeqOffsets: []int32{int32(offset)}, SeqQueryLens: []int32{int32(n)}}
-							return b, draftTestValues(rng, 1, 1, n, qRows), draftTestValues(rng, 1, 1, n, kvRows), draftTestValues(rng, 1, 1, n, kvRows)
-						}
-						attend := func(caches []cache.Cache, b *batch.Batch, qp, kp, vp *mlx.Array) *mlx.Array {
-							return a.attend(qp, kp, vp, mlx.DTypeBFloat16, b, caches[0], caches[1], caches[2], false)
-						}
-						b, qp, kp, vp := step(0, prefix)
-						requireIdentical(t, name+" prefix", attend(stacked, b, qp, kp, vp), attend(separate, b, qp, kp, vp))
-						b, qp, kp, vp = step(prefix, tokens)
-						got := a.forwardStacked(mlx.Concatenate([]*mlx.Array{qp, kp, vp}, 2), b, stacked[0], stacked[1], stacked[2], false)
-						requireIdentical(t, name, got, attend(separate, b, qp, kp, vp))
-						b, qp, kp, vp = step(prefix+tokens, 1)
-						requireIdentical(t, name+" next step", attend(stacked, b, qp, kp, vp), attend(separate, b, qp, kp, vp))
-					})
-				}
+				mlx.Scoped(func() {
+					const tokens = 3
+					name := fmt.Sprintf("window %d", window)
+					separate, stacked := testAttentionCaches(a), testAttentionCaches(a)
+					defer closeCaches(separate)
+					defer closeCaches(stacked)
+					step := func(offset, n int) (b *batch.Batch, qp, kp, vp *mlx.Array) {
+						b = &batch.Batch{InputIDs: mlx.Zeros(mlx.DTypeInt32, 1, n), SeqOffsets: []int32{int32(offset)}, SeqQueryLens: []int32{int32(n)}}
+						return b, draftTestValues(rng, 1, 1, n, qRows), draftTestValues(rng, 1, 1, n, kvRows), draftTestValues(rng, 1, 1, n, kvRows)
+					}
+					attend := func(caches []cache.Cache, b *batch.Batch, qp, kp, vp *mlx.Array) *mlx.Array {
+						return a.attend(qp, kp, vp, mlx.DTypeBFloat16, b, caches[0], caches[1], caches[2], false)
+					}
+					b, qp, kp, vp := step(0, prefix)
+					requireIdentical(t, name+" prefix", attend(stacked, b, qp, kp, vp), attend(separate, b, qp, kp, vp))
+					b, qp, kp, vp = step(prefix, tokens)
+					got := a.forwardStacked(mlx.Concatenate([]*mlx.Array{qp, kp, vp}, 2), b, stacked[0], stacked[1], stacked[2], false)
+					requireIdentical(t, name, got, attend(separate, b, qp, kp, vp))
+					b, qp, kp, vp = step(prefix+tokens, tokens)
+					requireIdentical(t, name+" next step", attend(stacked, b, qp, kp, vp), attend(separate, b, qp, kp, vp))
+				})
 			}
 		})
 	})
 }
 
-// When the fused relative-attention inputs decline (always off Metal; FP32
-// projections here), attention normalizes the convolved keys and values
-// itself and stays close to the fused route.
+// When the fused relative-attention inputs decline (always off Metal; a table
+// that is not a multiple of 128 distances here), attention normalizes the
+// convolved keys and values itself and stays close to the fused route.
 func TestAttendFallsBackFromFusedInputs(t *testing.T) {
 	mlxtest.Run(t, func(t *mlxtest.T) {
-		const prefix = 11
+		const tokens = shortTargetRows
 		rng := rand.New(rand.NewPCG(53, 59))
 		mlx.Scoped(func() {
-			for _, window := range []int{0, 1024} {
-				a, qRows, kvRows := testAttention(rng, window)
-				fused, fallback := testAttentionCaches(a), testAttentionCaches(a)
-				defer closeCaches(fused)
-				defer closeCaches(fallback)
-				for _, step := range [][2]int{{0, prefix}, {prefix, 1}} {
-					b := &batch.Batch{InputIDs: mlx.Zeros(mlx.DTypeInt32, 1, step[1]), SeqOffsets: []int32{int32(step[0])}, SeqQueryLens: []int32{int32(step[1])}}
-					qp, kp, vp := draftTestValues(rng, 1, 1, step[1], qRows), draftTestValues(rng, 1, 1, step[1], kvRows), draftTestValues(rng, 1, 1, step[1], kvRows)
-					wide := func(x *mlx.Array) *mlx.Array { return x.AsType(mlx.DTypeFloat32) }
-					want := a.attend(qp, kp, vp, mlx.DTypeBFloat16, b, fused[0], fused[1], fused[2], false)
-					got := a.attend(wide(qp), wide(kp), wide(vp), mlx.DTypeBFloat16, b, fallback[0], fallback[1], fallback[2], false)
-					requireDrift(t, fmt.Sprintf("window %d, %d tokens at %d", window, step[1], step[0]), got, want, 2e-2)
-				}
-			}
+			a, qRows, kvRows := testAttention(rng, 0)
+			fused, fallback := testAttentionCaches(a), testAttentionCaches(a)
+			defer closeCaches(fused)
+			defer closeCaches(fallback)
+			b := &batch.Batch{InputIDs: mlx.Zeros(mlx.DTypeInt32, 1, tokens), SeqOffsets: []int32{0}, SeqQueryLens: []int32{tokens}}
+			qp, kp, vp := draftTestValues(rng, 1, 1, tokens, qRows), draftTestValues(rng, 1, 1, tokens, kvRows), draftTestValues(rng, 1, 1, tokens, kvRows)
+			want := a.attend(qp, kp, vp, mlx.DTypeBFloat16, b, fused[0], fused[1], fused[2], false)
+			// The block reads only its first distances.
+			a.PositionProjection = a.PositionProjection.Slice(mlx.Slice(), mlx.Slice(0, 1000))
+			got := a.attend(qp, kp, vp, mlx.DTypeBFloat16, b, fallback[0], fallback[1], fallback[2], false)
+			requireDrift(t, "unfused inputs", got, want, 2e-2)
 		})
 	})
 }

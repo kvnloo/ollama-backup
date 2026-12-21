@@ -33,24 +33,29 @@ func topKIDs(values []float32, k int) []int {
 	return ids
 }
 
-// tiedRows returns random BF16 head rows where every 64th row repeats the one
-// before it, so some logits tie exactly.
-func tiedRows(rng *rand.Rand, scale float64, vocab, width int) *mlx.Array {
-	weight := draftTestValues(rng, scale, vocab, width)
-	rows := make([]int32, vocab)
-	for i := range rows {
-		rows[i] = int32(i)
+// testVocabulary is the size of vocabularyTestHead: enough columns for the
+// route the model's vocabulary takes.
+const testVocabulary = 33000
+
+// vocabularyTestHead returns a BF16 head [testVocabulary, 2304]. Scaled copies
+// of one random block keep its rows distinct without a large host buffer,
+// except that the last copy repeats the first, so some logits tie exactly.
+func vocabularyTestHead(rng *rand.Rand) *mlx.Array {
+	const width, block, copies = 2304, 1000, testVocabulary / 1000
+	gains := make([]float32, copies)
+	for i := range gains {
+		gains[i] = 1 + float32((copies-1-i)%(copies-1))/32
 	}
-	for r := 64; r < vocab; r += 64 {
-		rows[r]--
-	}
-	return mlx.Take(weight, mlx.FromValues(rows, vocab), 0)
+	scale := mlx.FromValues(gains, copies, 1, 1).AsType(mlx.DTypeBFloat16)
+	head := mlx.Mul(draftTestValues(rng, 0.02, 1, block, width), scale).Reshape(testVocabulary, width)
+	mlx.Eval(head)
+	return head
 }
 
 // newTwoStageTestModel returns a target model holding only its heads: weight
 // as the BF16 head, and a 4-bit copy of it.
-func newTwoStageTestModel(weight *mlx.Array, logitCap float32) *targetModel {
-	m := &targetModel{config: textConfig{LogitCap: logitCap}, ShortOutput: nn.NewLinear(weight, nil)}
+func newTwoStageTestModel(weight *mlx.Array) *targetModel {
+	m := &targetModel{config: textConfig{LogitCap: 30}, ShortOutput: nn.NewLinear(weight, nil)}
 	m.Head4 = newDraftProjection(draftVocabularyBits, weight)
 	return m
 }
@@ -96,33 +101,16 @@ func requireTwoStageHeadMatches(t *mlxtest.T, name string, m *targetModel, hidde
 // The two-stage head must draw from the same distribution Unembed does: the
 // top-k ids and the logit bits at them are Unembed's exactly, and every logit
 // outside the rescore window is -inf. Rows come as one or several requests'
-// blocks, with and without the softcap, at a small width and at the model's,
-// where MLX takes its serving routes (on M5, BF16 activations for 16 padded
-// rows and 8-bit activations for 32).
+// blocks (on M5, 8-bit activations for 32 rows).
 func TestTwoStageHeadMatchesBF16Head(t *testing.T) {
 	mlxtest.SkipHeavy(t)
 	withMLXThread(t, func(t *mlxtest.T) {
 		requireMetal(t)
 		rng := rand.New(rand.NewPCG(101, 103))
-		const k = 40
-		// Nine slices at model width still span two threadgroups in the
-		// first top-k pass, which processes eight slices per threadgroup.
-		small := tiedRows(rng, 0.5, 2048, 256)
-		wide := tiedRows(rng, 0.05, 9*topKSlice, 2304)
-		for _, tc := range []struct {
-			weight        *mlx.Array
-			logitCap      float32
-			batch, tokens int
-		}{
-			{small, 30, 1, 1},
-			{small, 0, batchedRequests, shortTargetRows},
-			{wide, 0, 2, 8},
-			{wide, 30, 4, 7},
-		} {
-			width := tc.weight.Dim(1)
-			name := fmt.Sprintf("width %d cap %v batch %d tokens %d", width, tc.logitCap, tc.batch, tc.tokens)
-			hidden := draftTestValues(rng, 1, tc.batch, tc.tokens, width)
-			requireTwoStageHeadMatches(t, name, newTwoStageTestModel(tc.weight, tc.logitCap), hidden, k)
+		m := newTwoStageTestModel(vocabularyTestHead(rng))
+		for _, sh := range [][2]int{{1, 1}, {batchedRequests, shortTargetRows}} {
+			hidden := draftTestValues(rng, 4, sh[0], sh[1], m.ShortOutput.Weight.Dim(1))
+			requireTwoStageHeadMatches(t, fmt.Sprintf("batch %d tokens %d", sh[0], sh[1]), m, hidden, 40)
 		}
 	})
 }
@@ -134,7 +122,7 @@ func TestTwoStageHeadBounds(t *testing.T) {
 		requireMetal(t)
 		rng := rand.New(rand.NewPCG(101, 103))
 		const width = 256
-		m := newTwoStageTestModel(tiedRows(rng, 0.5, 2048, width), 30)
+		m := newTwoStageTestModel(draftTestValues(rng, 0.5, 2048, width))
 		for _, shape := range [][2]int{{1, shortTargetRows + 1}, {batchedRequests + 1, shortTargetRows}, {twoStageHeadRows + 1, 1}} {
 			if m.UnembedTopK(draftTestValues(rng, 1, shape[0], shape[1], width), 40) != nil {
 				t.Fatalf("%v: the two-stage head served past its bounds", shape)

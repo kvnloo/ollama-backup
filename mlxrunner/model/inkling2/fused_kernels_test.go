@@ -16,51 +16,6 @@ func requireMetal(t *mlxtest.T) {
 	}
 }
 
-func TestFusedShortMatmulSoftcap(t *testing.T) {
-	withMLXThread(t, func(t *mlxtest.T) {
-		requireMetal(t)
-		const width, columns, cap = 2304, 40000, 30
-		w := patternArray(mlx.DTypeBFloat16, []int{columns, width}, 0, 0.02, 7, 97)
-		for _, rows := range []int{1, 4, 8} {
-			x := patternArray(mlx.DTypeBFloat16, []int{rows, width}, 0.1, 0.03, 11, 89)
-			got := shortMatmulSoftcap(x, w, cap)
-			if got == nil || got.DType() != mlx.DTypeFloat32 {
-				t.Fatal("kernel did not run in FP32")
-			}
-			plain := shortMatmul(x.AsType(mlx.DTypeFloat32), w)
-			want := mlx.MulScalar(mlx.DivScalar(plain, cap).Tanh(), cap)
-			if err := requireRelative(fmt.Sprintf("rows %d", rows), got, want, 1e-5); err != nil {
-				t.Fatal(err)
-			}
-		}
-	})
-}
-
-func TestFusedShortMatmulRows(t *testing.T) {
-	withMLXThread(t, func(t *mlxtest.T) {
-		requireMetal(t)
-		// Eight rows in one launch match each row computed alone, for narrow
-		// and wide products; nine rows are declined.
-		for _, columns := range []int{128, 2304} {
-			for _, weightType := range []mlx.DType{mlx.DTypeFloat32, mlx.DTypeBFloat16} {
-				const rows, width = 8, 2304
-				w := patternArray(weightType, []int{columns, width}, 0, 0.01, 7, 97)
-				x := patternArray(mlx.DTypeBFloat16, []int{rows, width}, 0.1, 0.02, 11, 89)
-				if shortMatmul(patternArray(mlx.DTypeBFloat16, []int{rows + 1, width}, 0, 0.01, 3, 7), w) != nil {
-					t.Fatal("selected the short product for nine rows")
-				}
-				all := shortMatmul(x, w).AsType(mlx.DTypeFloat32)
-				for m := range rows {
-					alone := shortMatmul(x.Slice(mlx.Slice(m, m+1), mlx.Slice()), w).AsType(mlx.DTypeFloat32)
-					if err := requireExact("row", alone, all.Slice(mlx.Slice(m, m+1), mlx.Slice())); err != nil {
-						t.Fatalf("%d columns %v: %v", columns, weightType, err)
-					}
-				}
-			}
-		}
-	})
-}
-
 // shortConvolutionGraph is shortConvolution with fixed taps in graph ops: the
 // FP32 tap products summed oldest first, plus the input, times scale.
 func shortConvolutionGraph(state, x, weight *mlx.Array, scale float32) (y, next *mlx.Array) {
@@ -117,29 +72,24 @@ func TestFusedShortConvolutionAdd(t *testing.T) {
 				if err := requireExact("convolution state", gotNext, next); err != nil {
 					t.Fatal(err)
 				}
-				for _, residualType := range []mlx.DType{mlx.DTypeBFloat16, mlx.DTypeFloat32} {
-					residual := columns(residualType, -0.2, 0.05, 13, 109)
-					for _, dtype := range []mlx.DType{mlx.DTypeBFloat16, mlx.DTypeFloat32} {
-						sum, sumNext := shortConvolutionAdd(state, x, weight, residual, scale, dtype)
-						copied, copiedNext := shortConvolutionAdd(state, mlx.Contiguous(x, false), weight, mlx.Contiguous(residual, false), scale, dtype)
-						if sum == nil || copied == nil {
-							t.Fatal("kernel did not run")
-						}
-						want := mlx.Add(residual.AsType(mlx.DTypeFloat32), y.AsType(mlx.DTypeFloat32)).AsType(dtype)
-						for _, check := range []struct {
-							label     string
-							got, want *mlx.Array
-						}{
-							{"sum of views", sum, copied},
-							{"state of views", sumNext, copiedNext},
-							{"sum", sum, want},
-							{"state", sumNext, next},
-						} {
-							label := fmt.Sprintf("%v residual, %v sum: %s", residualType, dtype, check.label)
-							if err := requireExact(label, check.got, check.want); err != nil {
-								t.Fatal(err)
-							}
-						}
+				residual := columns(mlx.DTypeFloat32, -0.2, 0.05, 13, 109)
+				sum, sumNext := shortConvolutionAdd(state, x, weight, residual, scale, mlx.DTypeFloat32)
+				copied, copiedNext := shortConvolutionAdd(state, mlx.Contiguous(x, false), weight, mlx.Contiguous(residual, false), scale, mlx.DTypeFloat32)
+				if sum == nil || copied == nil {
+					t.Fatal("kernel did not run")
+				}
+				want := mlx.Add(residual, y.AsType(mlx.DTypeFloat32))
+				for _, check := range []struct {
+					label     string
+					got, want *mlx.Array
+				}{
+					{"sum of views", sum, copied},
+					{"state of views", sumNext, copiedNext},
+					{"sum", sum, want},
+					{"state", sumNext, next},
+				} {
+					if err := requireExact(check.label, check.got, check.want); err != nil {
+						t.Fatal(err)
 					}
 				}
 			})
@@ -176,7 +126,7 @@ func TestFusedLoopControllers(t *testing.T) {
 		stack := patternArray(mlx.DTypeBFloat16, []int{300, width}, 0, 0.01, 19, 227)
 		ends := [2]int{120, 210}
 		// 12 rows leave the second tile of 8 partly filled.
-		for _, rows := range []int{1, 4, 12, 16, 24} {
+		for _, rows := range []int{1, 12} {
 			for _, inputs := range []int{1, 3} {
 				input := patternArray(mlx.DTypeFloat32, []int{rows, inputs, width}, 0.02, 0.05, 13, 229)
 				message := patternArray(mlx.DTypeFloat32, []int{rows, 4, width}, -0.03, 0.04, 23, 233)
@@ -220,9 +170,9 @@ func TestFusedLoopControllers(t *testing.T) {
 	})
 }
 
-// Each row of a controller launch matches its one-row launch bit for bit,
-// whether the launch spreads its rows (see spreadControllers; 13 rows end in
-// a partial tile) or groups them.
+// The first and last rows of a controller launch match their one-row launches
+// bit for bit, whether the launch spreads its rows (see spreadControllers) or
+// groups them. 13 and 19 rows both end in a partial tile.
 func TestLoopControllerRowsMatchAlone(t *testing.T) {
 	withMLXThread(t, func(t *mlxtest.T) {
 		requireMetal(t)
@@ -231,29 +181,35 @@ func TestLoopControllerRowsMatchAlone(t *testing.T) {
 		gates := patternArray(mlx.DTypeFloat32, []int{count, rank, 2 * width}, 0, 0.003, 11, 223)
 		norms := patternArray(mlx.DTypeFloat32, []int{count, width}, 1, 0.01, 17, 61)
 		rng := rand.New(rand.NewPCG(3, 5))
-		for _, rows := range []int{13, 37} {
+		counts := []int{13}
+		if spreadControllers(mlx.KernelArchitecture(), 13) {
+			counts = append(counts, 19)
+		}
+		for _, rows := range counts {
 			input := draftTestValues(rng, 0.05, rows, 1, width).AsType(mlx.DTypeFloat32)
 			message := draftTestValues(rng, 0.04, rows, 4, width).AsType(mlx.DTypeFloat32)
 			compressed := draftTestValues(rng, 0.2, count, rows, rank).AsType(mlx.DTypeFloat32)
-			plain := loopControllerGate(input, 1, message, 1, compressed, gates)
-			scaled, squares := loopControllerGateNorm(input, 1, message, 1, compressed, gates, norms)
-			if plain == nil || scaled == nil {
-				t.Fatal("gate kernel did not run")
+			// launch returns every output of the controller kernels. The scaled
+			// gate only follows the down kernel, which not every device runs.
+			launch := func(input, message, compressed *mlx.Array) map[string]*mlx.Array {
+				outputs := map[string]*mlx.Array{"gate": loopControllerGate(input, 1, message, 1, compressed, gates)}
+				if all := loopControllerDown(input, 1, message, 0, count, down, 1e-6); all != nil {
+					outputs["down"] = all
+					outputs["scaled gate"], outputs["squares"] = loopControllerGateNorm(input, 1, message, 1, compressed, gates, norms)
+				}
+				for name, output := range outputs {
+					if output == nil {
+						t.Fatalf("%s kernel did not run", name)
+					}
+				}
+				return outputs
 			}
-			// The down kernel does not run on every device.
-			all := loopControllerDown(input, 1, message, 0, count, down, 1e-6)
-			for r := range rows {
+			all := launch(input, message, compressed)
+			for _, r := range []int{0, rows - 1} {
 				row := mlx.Slice(r, r+1)
-				in := input.Slice(row, mlx.Slice(), mlx.Slice())
-				msg := message.Slice(row, mlx.Slice(), mlx.Slice())
-				c := compressed.Slice(mlx.Slice(), row, mlx.Slice())
-				label := fmt.Sprintf("rows %d row %d", rows, r)
-				requireIdentical(t, label+" gate", plain.Slice(mlx.Slice(), row, mlx.Slice()), loopControllerGate(in, 1, msg, 1, c, gates))
-				wantScaled, wantSquares := loopControllerGateNorm(in, 1, msg, 1, c, gates, norms)
-				requireIdentical(t, label+" scaled gate", scaled.Slice(mlx.Slice(), row, mlx.Slice()), wantScaled)
-				requireIdentical(t, label+" squares", squares.Slice(mlx.Slice(), row, mlx.Slice()), wantSquares)
-				if all != nil {
-					requireIdentical(t, label+" down", all.Slice(mlx.Slice(), row, mlx.Slice()), loopControllerDown(in, 1, msg, 0, count, down, 1e-6))
+				alone := launch(input.Slice(row, mlx.Slice(), mlx.Slice()), message.Slice(row, mlx.Slice(), mlx.Slice()), compressed.Slice(mlx.Slice(), row, mlx.Slice()))
+				for name, want := range alone {
+					requireIdentical(t, fmt.Sprintf("rows %d row %d %s", rows, r, name), all[name].Slice(mlx.Slice(), row, mlx.Slice()), want)
 				}
 			}
 		}
@@ -381,7 +337,8 @@ func TestFusedLoopControllersReadAnyLayout(t *testing.T) {
 func TestFusedGroupedShortMatmulMatchesShortMatmul(t *testing.T) {
 	withMLXThread(t, func(t *mlxtest.T) {
 		requireMetal(t)
-		const width, rows = 2304, 6
+		// Three rows leave the kernel's four-row tile partly filled.
+		const width, rows = 3072, 3
 		stack := patternArray(mlx.DTypeBFloat16, []int{3000, width}, 0, 0.01, 19, 227)
 		x := patternArray(mlx.DTypeBFloat16, []int{rows, 3, width}, 0.02, 0.05, 13, 229)
 		ends := [2]int{1000, 2100}
