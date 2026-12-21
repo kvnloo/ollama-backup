@@ -1097,7 +1097,7 @@ func TestDownloadStallDetection(t *testing.T) {
 	}
 
 	serverDir := t.TempDir()
-	blob, _ := createTestBlob(t, serverDir, 10*1024) // 10KB
+	blob, data := createTestBlob(t, serverDir, 10*1024) // 10KB
 
 	var requestCount atomic.Int32
 
@@ -1115,14 +1115,14 @@ func TestDownloadStallDetection(t *testing.T) {
 		w.Header().Set("Content-Length", fmt.Sprintf("%d", len(data)))
 		w.WriteHeader(http.StatusOK)
 
-		if count == 1 {
-			// First request: send partial data then stall
+		// The first GET resolves the URL. Stall the body GET so the
+		// watchdog must cancel the request before the retry can start.
+		if count == 2 {
 			w.Write(data[:1024]) // Send first 1KB
 			if f, ok := w.(http.Flusher); ok {
 				f.Flush()
 			}
-			// Stall for longer than stall timeout (test uses 200ms)
-			time.Sleep(500 * time.Millisecond)
+			<-r.Context().Done()
 			return
 		}
 
@@ -1136,30 +1136,23 @@ func TestDownloadStallDetection(t *testing.T) {
 
 	clientDir := t.TempDir()
 
-	start := time.Now()
-	err := Download(context.Background(), DownloadOptions{
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	err := Download(ctx, DownloadOptions{
 		Blobs:        []Blob{blob},
 		BaseURL:      server.URL,
 		DestDir:      clientDir,
-		StallTimeout: 200 * time.Millisecond, // Short timeout for testing
+		StallTimeout: 50 * time.Millisecond,
 	})
-	elapsed := time.Since(start)
 
 	if err != nil {
 		t.Fatalf("Download failed: %v", err)
 	}
 
-	// Should have retried after stall detection
-	if requestCount.Load() < 2 {
-		t.Errorf("Expected at least 2 requests (stall + retry), got %d", requestCount.Load())
+	if got := requestCount.Load(); got < 4 {
+		t.Fatalf("got %d requests, want resolve and body for both attempts", got)
 	}
-
-	// Should complete quickly with short stall timeout
-	if elapsed > 3*time.Second {
-		t.Errorf("Download took %v, stall detection should have triggered faster", elapsed)
-	}
-
-	t.Logf("Stall detection worked: %d requests in %v", requestCount.Load(), elapsed)
+	verifyBlob(t, clientDir, blob, data)
 }
 
 // ==================== Context Cancellation Tests ====================
@@ -1818,17 +1811,21 @@ func BenchmarkUploadThroughput(b *testing.B) {
 
 // ==================== Resume Tests ====================
 
+// The resume cases need a real above-threshold blob. Share the read-only
+// bytes and digest, keeping the servers, partial files and downloads separate.
+var resumeBlob = sync.OnceValues(func() (Blob, []byte) {
+	var pattern [256]byte
+	for i := range pattern {
+		pattern[i] = byte(i * 13)
+	}
+	data := bytes.Repeat(pattern[:], (resumeThreshold+1024)/len(pattern))
+	return Blob{Digest: fmt.Sprintf("sha256:%x", sha256.Sum256(data)), Size: int64(len(data))}, data
+})
+
 func TestResumeFromPartialFile(t *testing.T) {
 	t.Parallel()
-	// Create a blob large enough for resume (>= resumeThreshold)
-	blobSize := resumeThreshold + 1024
-	data := make([]byte, blobSize)
-	for i := range data {
-		data[i] = byte((i * 13) % 256)
-	}
-	h := sha256.Sum256(data)
-	digest := fmt.Sprintf("sha256:%x", h)
-	blob := Blob{Digest: digest, Size: int64(blobSize)}
+	blob, data := resumeBlob()
+	blobSize, digest := len(data), blob.Digest
 
 	var rangeHeader string
 	var mu sync.Mutex
@@ -1964,14 +1961,8 @@ func TestDownloadStallGivesUp(t *testing.T) {
 
 func TestResumeCorruptPartialFile(t *testing.T) {
 	t.Parallel()
-	blobSize := resumeThreshold + 1024
-	data := make([]byte, blobSize)
-	for i := range data {
-		data[i] = byte((i * 13) % 256)
-	}
-	h := sha256.Sum256(data)
-	digest := fmt.Sprintf("sha256:%x", h)
-	blob := Blob{Digest: digest, Size: int64(blobSize)}
+	blob, data := resumeBlob()
+	blobSize, digest := len(data), blob.Digest
 
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodHead {
@@ -2002,10 +1993,7 @@ func TestResumeCorruptPartialFile(t *testing.T) {
 
 	// Pre-create a partial .tmp file with CORRUPT data
 	partialSize := blobSize / 2
-	corruptData := make([]byte, partialSize)
-	for i := range corruptData {
-		corruptData[i] = 0xFF // All 0xFF — definitely wrong
-	}
+	corruptData := bytes.Repeat([]byte{0xff}, partialSize)
 	dest := filepath.Join(clientDir, digestToPath(digest))
 	os.MkdirAll(filepath.Dir(dest), 0o755)
 	os.WriteFile(dest+".tmp", corruptData, 0o644)
@@ -2034,14 +2022,8 @@ func TestResumeCorruptPartialFile(t *testing.T) {
 
 func TestResumePartialFileLargerThanBlob(t *testing.T) {
 	t.Parallel()
-	blobSize := resumeThreshold + 1024
-	data := make([]byte, blobSize)
-	for i := range data {
-		data[i] = byte((i * 13) % 256)
-	}
-	h := sha256.Sum256(data)
-	digest := fmt.Sprintf("sha256:%x", h)
-	blob := Blob{Digest: digest, Size: int64(blobSize)}
+	blob, data := resumeBlob()
+	blobSize, digest := len(data), blob.Digest
 
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodHead {
@@ -2143,14 +2125,8 @@ func TestResumeBelowThreshold(t *testing.T) {
 
 func TestResumeServerDoesNotSupportRange(t *testing.T) {
 	t.Parallel()
-	blobSize := resumeThreshold + 1024
-	data := make([]byte, blobSize)
-	for i := range data {
-		data[i] = byte((i * 13) % 256)
-	}
-	h := sha256.Sum256(data)
-	digest := fmt.Sprintf("sha256:%x", h)
-	blob := Blob{Digest: digest, Size: int64(blobSize)}
+	blob, data := resumeBlob()
+	blobSize, digest := len(data), blob.Digest
 
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodHead {
@@ -2194,14 +2170,8 @@ func TestResumeServerDoesNotSupportRange(t *testing.T) {
 
 func TestResumePartialFileExactSize(t *testing.T) {
 	t.Parallel()
-	blobSize := resumeThreshold + 1024
-	data := make([]byte, blobSize)
-	for i := range data {
-		data[i] = byte((i * 13) % 256)
-	}
-	h := sha256.Sum256(data)
-	digest := fmt.Sprintf("sha256:%x", h)
-	blob := Blob{Digest: digest, Size: int64(blobSize)}
+	blob, data := resumeBlob()
+	blobSize, digest := len(data), blob.Digest
 
 	var requestCount atomic.Int32
 
@@ -2426,7 +2396,7 @@ func TestComputeParts(t *testing.T) {
 
 func TestChunkedUploadBasic(t *testing.T) {
 	t.Parallel()
-	blobSize := resumeThreshold + 1024
+	const blobSize = 64<<10 + 1024
 	data := make([]byte, blobSize)
 	for i := range data {
 		data[i] = byte((i * 7) % 256)
@@ -2492,7 +2462,7 @@ func TestChunkedUploadBasic(t *testing.T) {
 // use PATCH so the server has the chance to redirect.
 func TestChunkedUploadCDNRedirect(t *testing.T) {
 	t.Parallel()
-	blobSize := resumeThreshold + 1024
+	const blobSize = 64<<10 + 1024
 	data := make([]byte, blobSize)
 	for i := range data {
 		data[i] = byte((i * 7) % 256)
@@ -2574,7 +2544,7 @@ func TestChunkedUploadCDNRedirect(t *testing.T) {
 
 func TestChunkedUploadPartRetry(t *testing.T) {
 	t.Parallel()
-	blobSize := resumeThreshold + 1024
+	const blobSize = 64<<10 + 1024
 	data := make([]byte, blobSize)
 	for i := range data {
 		data[i] = byte(i % 256)

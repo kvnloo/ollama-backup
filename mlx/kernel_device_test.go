@@ -4,6 +4,14 @@ import (
 	"testing"
 )
 
+func TestKernelArchitectureWithoutLibrary(t *testing.T) {
+	if initLoadedPath == "" {
+		if got := kernelArchitecture(); got != "" {
+			t.Fatalf("architecture without an MLX library = %q, want empty", got)
+		}
+	}
+}
+
 func TestAppleGPU(t *testing.T) {
 	type device struct {
 		generation int

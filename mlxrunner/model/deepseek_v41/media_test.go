@@ -2,7 +2,9 @@ package deepseek_v41
 
 import (
 	"bytes"
+	"encoding/binary"
 	"fmt"
+	"hash/crc32"
 	"image"
 	"image/color"
 	"image/png"
@@ -64,11 +66,17 @@ func TestPrepareImagePatchesAndExpansion(t *testing.T) {
 
 func TestRejectsLargeSourceImageBeforeDecode(t *testing.T) {
 	var encoded bytes.Buffer
-	if err := png.Encode(&encoded, image.NewGray(image.Rect(0, 0, 7100, 7100))); err != nil {
+	// Keep only the PNG signature and IHDR. There is deliberately no pixel
+	// data, so a full decode before the dimension check would fail this test.
+	if err := png.Encode(&encoded, image.NewGray(image.Rect(0, 0, 1, 1))); err != nil {
 		t.Fatal(err)
 	}
+	header := encoded.Bytes()[:33]
+	binary.BigEndian.PutUint32(header[16:20], 7100)
+	binary.BigEndian.PutUint32(header[20:24], 7100)
+	binary.BigEndian.PutUint32(header[29:33], crc32.ChecksumIEEE(header[12:29]))
 	m := &Model{Config: &Config{Vision: visionConfig{PatchSize: 14, DownsampleRatio: 3, MinPixels: 1, MaxImageTokens: 1024}}}
-	_, _, err := m.preprocessImage(encoded.Bytes())
+	_, _, err := m.preprocessImage(header)
 	if err == nil || !strings.Contains(err.Error(), "source pixels") {
 		t.Fatalf("preprocessImage() error = %v, want source pixel limit", err)
 	}
