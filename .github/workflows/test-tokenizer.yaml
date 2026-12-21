@@ -25,9 +25,12 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
+          # Include this file so the small cache from this job never takes the
+          # key the full Linux job uses.
           cache-dependency-path: |
             go.sum
             mlx/include/mlx/c/*.h
+            .github/workflows/test-tokenizer.yaml
       - name: Cache tokenizer data
         uses: actions/cache@v4
         with:

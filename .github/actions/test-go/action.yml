@@ -20,6 +20,14 @@ runs:
       shell: bash
       run: .github/scripts/prepare_mlx_darwin.sh
 
+    # test.yaml builds the real UI on Linux. Here the app only needs a file to embed.
+    - name: Stub the UI bundle
+      if: runner.os != 'Linux'
+      shell: bash
+      run: |
+        mkdir -p app/ui/app/dist
+        touch app/ui/app/dist/index.html
+
     - name: Run Go tests
       shell: bash
       env:
@@ -38,14 +46,10 @@ runs:
           # under the detector. Avoid repeating the model and parser suites.
           time go test -race -count=1 ./server ./cmd/launch ./llm ./transfer \
             ./internal/proxy ./manifest ./middleware ./mlx/mlxthread/... ./mlxrunner ./mlxrunner/tokenizer
-        elif [[ "$RUNNER_OS" == Linux ]]; then
-          # Run the portable suite once, starting long packages first.
+        elif [[ "$RUNNER_OS" != macOS ]]; then
+          # Start long packages first. Windows runs the full suite too: lint
+          # compiles every package there anyway, so a subset saves little.
           time go test -count=1 ./server ./cmd/launch ./...
-        elif [[ "$RUNNER_OS" == Windows ]]; then
-          time {
-            go test -count=1 ./app/... ./llm ./discover ./parser ./cmd/internal/fileutil ./mlx/mlxthread/...
-            go test -count=1 -run 'Windows|WSL' ./cmd/launch
-          }
         else
           # Exercise Metal compilation, model loading, attention and cache
           # restore without compiling every model's GPU kernels on the small Mac.

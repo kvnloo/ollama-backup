@@ -44,19 +44,6 @@ jobs:
         with:
           go-version-file: go.mod
           cache-dependency-path: ${{ matrix.dependencies }}
-      - uses: actions/setup-node@v4
-        if: ${{ !matrix.race }}
-        with:
-          node-version: '20'
-      - name: Install UI dependencies
-        if: ${{ !matrix.race }}
-        working-directory: ./app/ui/app
-        run: npm ci
-      - name: Generate the same files as the regular PR jobs
-        if: ${{ !matrix.race }}
-        run: |
-          go install github.com/tkrajina/typescriptify-golang-structs/tscriptify@latest
-          go generate ./...
       - name: Run Go tests
         uses: ./.github/actions/test-go
         with:

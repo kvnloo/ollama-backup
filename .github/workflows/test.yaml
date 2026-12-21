@@ -413,19 +413,18 @@ jobs:
           cache-dependency-path: |
             go.sum
             mlx/include/mlx/c/*.h
+      # The UI is the same on every platform, so test and build it once.
       - uses: actions/setup-node@v4
+        if: ${{ startsWith(matrix.os, 'ubuntu') }}
         with:
           node-version: '20'
-      - name: Install UI dependencies
-        working-directory: ./app/ui/app
-        run: npm ci
-      - name: Install tscriptify
-        run: |
-          go install github.com/tkrajina/typescriptify-golang-structs/tscriptify@latest
-      - name: Run UI tests
+      - name: Test and build the UI
         if: ${{ startsWith(matrix.os, 'ubuntu') }}
         working-directory: ./app/ui/app
-        run: npm test
+        run: |
+          npm ci
+          npm test
+          npm run build
       - name: Verify MLX generated files are current
         if: ${{ startsWith(matrix.os, 'ubuntu') }}
         run: |
@@ -435,12 +434,13 @@ jobs:
             mlx/generated.h \
             mlx/generated.c \
             mlx/include/mlx/c
-      - name: Run go generate
-        run: go generate ./...
-
+      # The Go types behind these only build on macOS and Windows.
       - name: Verify UI generated types are current
-        if: ${{ startsWith(matrix.os, 'ubuntu') }}
-        run: git diff --exit-code -- app/ui/app/codegen/gotypes.gen.ts
+        if: ${{ startsWith(matrix.os, 'macos') }}
+        run: |
+          go install github.com/tkrajina/typescriptify-golang-structs/tscriptify
+          go generate -run tscriptify ./app/ui
+          git diff --exit-code -- app/ui/app/codegen/gotypes.gen.ts
 
       # Keep test diagnostics after setup failures, but release superseded runs.
       - name: go test
