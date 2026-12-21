@@ -1144,7 +1144,6 @@ func TestDownloadStallDetection(t *testing.T) {
 		DestDir:      clientDir,
 		StallTimeout: 50 * time.Millisecond,
 	})
-
 	if err != nil {
 		t.Fatalf("Download failed: %v", err)
 	}

@@ -1,0 +1,56 @@
+name: Warm Go build caches
+
+# Pull requests can restore caches from main, but not from other PRs.
+# Populate the same keys as test.yaml when the toolchain or modules change.
+on:
+  push:
+    branches: [main]
+    paths:
+      - go.mod
+      - go.sum
+      - .github/workflows/go-cache.yaml
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        race: [false, true]
+        exclude:
+          - os: windows-latest
+            race: true
+        include:
+          - race: false
+            dependencies: go.sum
+          - race: true
+            dependencies: |
+              go.mod
+              go.sum
+    runs-on: ${{ matrix.os }}
+    env:
+      CGO_ENABLED: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        id: go
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: ${{ matrix.dependencies }}
+      - uses: actions/setup-node@v4
+        if: steps.go.outputs.cache-hit != 'true'
+        with:
+          node-version: '20'
+      - name: Build embedded UI
+        if: steps.go.outputs.cache-hit != 'true'
+        working-directory: ./app/ui/app
+        run: |
+          npm ci
+          npm run build
+      - name: Compile test packages
+        if: steps.go.outputs.cache-hit != 'true'
+        env:
+          GORACE: atexit_sleep_ms=0
+        run: go test ${{ matrix.race && '-race' || '' }} -run '^$' ./...
