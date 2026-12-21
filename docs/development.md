@@ -169,10 +169,24 @@ docker build --build-arg FLAVOR=rocm .
 
 ## Running tests
 
-To run tests, use `go test`:
+Run the Go tests from the repository root.
 
 ```shell
 go test ./...
+```
+
+On macOS, pull requests can reuse a passing run of `./mlx/...` and
+`./mlxrunner/...` when their sources, dependencies, fixtures, native libraries
+and toolchain match. The log links to that run. All other packages run fresh.
+The regular and race jobs have separate results, and both run in full nightly on
+`main`.
+
+With the [MLX engine](#mlx-engine-optional) built, run both native checks locally
+with fresh results. The first command also runs each benchmark once.
+
+```shell
+OLLAMA_TEST_REQUIRE_MLX=1 go test -count=1 ./mlx/... ./mlxrunner/... -args '-test.bench=.' '-test.benchtime=1x'
+OLLAMA_TEST_REQUIRE_MLX=1 GORACE=atexit_sleep_ms=0 go test -race -count=1 ./mlx/... ./mlxrunner/...
 ```
 
 ## Library detection
