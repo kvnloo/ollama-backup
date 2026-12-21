@@ -1,8 +1,8 @@
 name: Test Go packages
-description: Run every package and require the native MLX payload on macOS.
+description: Run fresh Go tests with the native MLX payload on macOS.
 inputs:
   race:
-    description: Run the race detector instead of benchmark smoke checks
+    description: Run the race detector
     default: 'false'
 
 runs:
@@ -29,9 +29,18 @@ runs:
       run: |
         # Start long packages first. Go runs each package only once.
         packages=(./server ./cmd/launch ./...)
-        if [[ "$RACE" == true ]]; then
+        if [[ "$RACE" == true && "$RUNNER_OS" == macOS ]]; then
+          # Linux checks all Go packages. Exercise real Metal dispatch and
+          # the runner under -race here. The regular job checks kernel math.
+          time {
+            go test -race -count=1 -run '^TestThreadedMLXOperations$' ./mlx
+            go test -race -count=1 ./mlx/mlxthread/... ./mlxrunner
+          }
+        elif [[ "$RACE" == true ]]; then
           time go test -race -count=1 "${packages[@]}"
-        else
-          # Passing benchmark flags to each binary keeps packages parallel.
+        elif [[ "$RUNNER_OS" == Linux ]]; then
+          # Smoke-test the benchmarks once, keeping packages parallel.
           time go test -count=1 "${packages[@]}" -args -test.bench=. -test.benchtime=1x
+        else
+          time go test -count=1 "${packages[@]}"
         fi
