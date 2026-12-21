@@ -8,6 +8,25 @@ import (
 	"github.com/ollama/ollama/mlx/mlxtest"
 )
 
+func TestShortProductTiles(t *testing.T) {
+	for _, tc := range []struct{ rows, tile, columns int }{
+		{1, 1, 2},
+		{2, 2, 2},
+		{3, 4, 2},
+		{5, 8, 2},
+		{8, 8, 2},
+		{9, 16, 3},
+		{16, 16, 3},
+	} {
+		if got := shortRowsCompiled(tc.rows); got != tc.tile {
+			t.Errorf("%d rows: compiled for %d, want %d", tc.rows, got, tc.tile)
+		}
+		if got := vocabularyColumns(tc.rows); got != tc.columns {
+			t.Errorf("%d rows: %d vocabulary columns, want %d", tc.rows, got, tc.columns)
+		}
+	}
+}
+
 func TestShortMatmul(t *testing.T) {
 	for name, weightType := range map[string]mlx.DType{"bf16": mlx.DTypeBFloat16, "f32": mlx.DTypeFloat32} {
 		t.Run(name, func(t *testing.T) {
@@ -15,7 +34,9 @@ func TestShortMatmul(t *testing.T) {
 				if !mlx.MetalIsAvailable() {
 					t.Skip("requires Metal")
 				}
-				const rows, width, columns = 8, 520, 100
+				// Exercise a partial four-row tile. TestFusedShortMatmulRows
+				// checks a full eight-row tile and the nine-row fallback.
+				const rows, width, columns = 3, 520, 100
 				w := patternArray(weightType, []int{columns, width}, 0, 0.01, 7, 97)
 				x := patternArray(mlx.DTypeBFloat16, []int{rows, width}, 0.1, 0.02, 11, 89)
 				all := shortMatmul(x, w)

@@ -148,18 +148,24 @@ func TestKernelDeviceTuning(t *testing.T) {
 			pairs int
 			want  config
 		}{
-			{"applegpu_g14d", 24, config{8, 8, true}},
+			{"applegpu_g14d", 96, config{8, 8, true}},
+			{"applegpu_g14d", 97, config{4, 4, true}},
 			{"applegpu_g14d", 384, config{4, 4, true}},
-			{"applegpu_g14d", 2048, config{16, 1, true}},
-			{"applegpu_g17d", 24, config{8, 8, false}},
+			{"applegpu_g14d", 385, config{16, 1, true}},
+			{"applegpu_g17d", 384, config{8, 8, false}},
+			{"applegpu_g17d", 385, config{8, 2, false}},
 			{"applegpu_g17d", 1536, config{8, 2, false}},
-			{"applegpu_g17d", 4096, config{8, 1, false}},
+			{"applegpu_g17d", 1537, config{8, 1, false}},
 			{"applegpu_g17s", 96, config{8, 8, false}},
+			{"applegpu_g17s", 97, config{8, 4, false}},
 			{"applegpu_g17s", 384, config{8, 4, false}},
+			{"applegpu_g17s", 385, config{8, 1, false}},
 			{"applegpu_g18p", 24, config{4, 4, false}},
+			{"applegpu_g18p", 25, config{2, 2, false}},
 			{"applegpu_g18p", 96, config{2, 2, false}},
-			{"applegpu_g18p", 192, config{8, 1, false}},
+			{"applegpu_g18p", 97, config{8, 1, false}},
 			{"applegpu_g16x", 192, config{8, 4, false}},
+			{"applegpu_g16x", 193, config{8, 1, false}},
 			{"sm_90", 2048, config{8, 1, false}},
 		} {
 			groups, split, wide := relativePrologueConfig(tc.pairs, tc.arch)

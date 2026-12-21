@@ -305,6 +305,25 @@ func TestRelativeAttentionInputsMatchGraph(t *testing.T) {
 					close("table", table, r.Matmul(projection).Transpose(0, 2, 1, 3))
 					start := heads * (2*width + rel)
 					close("sink", sink, cols(start, start+heads).Transpose(0, 2, 1).ExpandDims(-1))
+
+					// The last token must match decode bit for bit even when
+					// the device chooses a different layout for a single token.
+					if tokens > 1 && tokenTau != nil {
+						last := mlx.Slice(tokens - 1)
+						token := func(x *mlx.Array) *mlx.Array { return x.Slice(mlx.Slice(), last, mlx.Slice()) }
+						alone := make([]*mlx.Array, 5)
+						alone[0], alone[1], alone[2], alone[3], alone[4] = relativeAttentionInputs(
+							token(source), token(k), token(v), queryScale, relativeScale, projection,
+							tokenTau.Slice(mlx.Slice(), last), heads, kvHeads, 22.6, 8, 1e-6)
+						if alone[0] == nil {
+							t.Fatal("single-token kernel did not run")
+						}
+						batched := []*mlx.Array{q, keys, values, table, sink}
+						for i, output := range batched {
+							batched[i] = output.Slice(mlx.Slice(), mlx.Slice(), last, mlx.Slice())
+						}
+						checkPrologueOutputs(t, "last token", batched, alone)
+					}
 				})
 			}
 		}
