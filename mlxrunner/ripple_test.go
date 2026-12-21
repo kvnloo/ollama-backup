@@ -560,7 +560,9 @@ func runRippleDFlash2Request(t *testing.T, r *Runner, prompt string, count int) 
 	request := rippleRunnerRequest(t, r, prompt, count)
 	// The shared helper requests logprobs, which would silently park drafting.
 	request.SamplerOpts.Logprobs, request.SamplerOpts.TopLogprobs = false, 0
-	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	// This deadlock guard includes the first native draft and selector calls,
+	// which can take over 30 seconds on a shared macOS runner under -race.
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 	defer cancel()
 	request.Ctx = ctx
 	if err := runRippleScheduledRequest(r, request); err != nil {
