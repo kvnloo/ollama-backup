@@ -1,50 +1,43 @@
 package launch
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
 	"os"
 	"path/filepath"
-	"sync"
+	"runtime"
 	"testing"
 )
 
-var scriptCache struct {
-	sync.Mutex
-	dir   string
-	files map[string]string
-}
+// macOS checks each new executable the first time it runs. Use one shell
+// entry point for all the fakes, with a separate script beside each link.
+// Sourcing it keeps $0, the arguments and stdin of the original command.
+var scriptLauncher string
 
-// linkScript installs an executable shell script at path as a symlink to a
-// shared copy with the same content. macOS checks each new executable on its
-// first run, which costs far more than running an already-checked one.
 func linkScript(t *testing.T, path, content string) {
 	t.Helper()
-	scriptCache.Lock()
-	defer scriptCache.Unlock()
-	sum := sha256.Sum256([]byte(content))
-	key := hex.EncodeToString(sum[:])
-	cached, ok := scriptCache.files[key]
-	if !ok {
-		cached = filepath.Join(scriptCache.dir, key)
-		// Read-only, so a test cannot rewrite every other test's copy.
-		if err := os.WriteFile(cached, []byte(content), 0o555); err != nil {
+	if runtime.GOOS != "darwin" {
+		if err := os.WriteFile(path, []byte(content), 0o755); err != nil {
 			t.Fatal(err)
 		}
-		scriptCache.files[key] = cached
+		return
 	}
-	if err := os.Symlink(cached, path); err != nil {
+	if err := os.WriteFile(path+".sh", []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(scriptLauncher, path); err != nil {
 		t.Fatal(err)
 	}
 }
 
-// setupScriptCache runs before any test, while TMPDIR is still the
-// process's own: tests point TMPDIR at directories they delete.
-func setupScriptCache() (cleanup func(), err error) {
+// Create the launcher before any tests change TMPDIR.
+func setupScriptLauncher() (cleanup func(), err error) {
 	dir, err := os.MkdirTemp("", "launch-scripts")
 	if err != nil {
 		return nil, err
 	}
-	scriptCache.dir, scriptCache.files = dir, map[string]string{}
+	scriptLauncher = filepath.Join(dir, "run")
+	if err := os.WriteFile(scriptLauncher, []byte("#!/bin/sh\n. \"$0.sh\"\n"), 0o555); err != nil {
+		os.RemoveAll(dir)
+		return nil, err
+	}
 	return func() { os.RemoveAll(dir) }, nil
 }

@@ -439,9 +439,7 @@ func TestQwenRunDoesNotRewriteConfig(t *testing.T) {
 		qwenBin = filepath.Join(qwenBinDir, "qwen.bat")
 		qwenScript = "@echo off\r\nexit /b 0\r\n"
 	}
-	if err := os.WriteFile(qwenBin, []byte(qwenScript), 0o755); err != nil {
-		t.Fatalf("failed to write fake qwen binary: %v", err)
-	}
+	linkScript(t, qwenBin, qwenScript)
 	if runtime.GOOS != "windows" {
 		if err := os.Chmod(qwenBin, 0o755); err != nil {
 			t.Fatalf("failed to chmod fake qwen binary: %v", err)
@@ -571,9 +569,7 @@ EOS
 fi
 exit 0
 `, installLog, filepath.Dir(qwenPath), qwenPath, qwenPath)
-		if err := os.WriteFile(filepath.Join(tmpDir, "bash"), []byte(bashScript), 0o755); err != nil {
-			t.Fatalf("failed to write fake bash: %v", err)
-		}
+		linkScript(t, filepath.Join(tmpDir, "bash"), bashScript)
 
 		withConfirm(t, func(prompt string) (bool, error) {
 			return true, nil
@@ -625,9 +621,7 @@ EOS
 /bin/chmod +x %q
 exit 0
 `, installLog, filepath.Dir(qwenPath), qwenPath, qwenPath)
-		if err := os.WriteFile(filepath.Join(tmpDir, "powershell"), []byte(powershellScript), 0o755); err != nil {
-			t.Fatalf("failed to write fake powershell: %v", err)
-		}
+		linkScript(t, filepath.Join(tmpDir, "powershell"), powershellScript)
 
 		withConfirm(t, func(prompt string) (bool, error) {
 			return true, nil
@@ -663,9 +657,7 @@ exit 0
 		t.Setenv("PATH", tmpDir)
 		qwenGOOS = "linux"
 		writeFakeBinary(t, tmpDir, "curl")
-		if err := os.WriteFile(filepath.Join(tmpDir, "bash"), []byte("#!/bin/sh\nexit 1\n"), 0o755); err != nil {
-			t.Fatalf("failed to write fake bash: %v", err)
-		}
+		linkScript(t, filepath.Join(tmpDir, "bash"), "#!/bin/sh\nexit 1\n")
 
 		withConfirm(t, func(prompt string) (bool, error) {
 			return true, nil

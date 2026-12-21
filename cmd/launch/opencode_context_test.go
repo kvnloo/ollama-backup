@@ -264,9 +264,7 @@ func TestOpenCodeRunConfigDiagnostic(t *testing.T) {
 			if tt.alternateV2 {
 				executable = filepath.Join(dir, "opencode-v2")
 			}
-			if err := os.WriteFile(executable, []byte(script), 0o755); err != nil {
-				t.Fatal(err)
-			}
+			linkScript(t, executable, script)
 			t.Setenv("PATH", dir)
 			previous := openCodeLoadedContextLength
 			openCodeLoadedContextLength = func(string) (int, error) { return 8192, nil }
@@ -312,9 +310,7 @@ func TestOpenCodeReadConfigBoundsDescendantWait(t *testing.T) {
 	dir := t.TempDir()
 	setTestHome(t, dir)
 	// Like the npm launcher, the wrapper starts a child with inherited output.
-	if err := os.WriteFile(filepath.Join(dir, "opencode"), []byte("#!/bin/sh\nsleep 10 &\nwait\n"), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	linkScript(t, filepath.Join(dir, "opencode"), "#!/bin/sh\nsleep 10 &\nwait\n")
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
 	oldTimeout, oldDelay := openCodeCommandTimeout, openCodeWaitDelay
 	openCodeCommandTimeout, openCodeWaitDelay = 200*time.Millisecond, 100*time.Millisecond
@@ -525,9 +521,7 @@ if [ "$1" = "--version" ]; then
 fi
 printf '%s\n' "$OPENCODE_CONFIG_CONTENT" "$@" > "$OPENCODE_LAUNCH_TEST_OUTPUT"
 `
-	if err := os.WriteFile(filepath.Join(bin, "opencode"), []byte(script), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	linkScript(t, filepath.Join(bin, "opencode"), script)
 	models := []LaunchModel{{Name: "selected:latest", Remote: true}}
 	o := &OpenCode{}
 	content := o.resolveContent("selected", models)

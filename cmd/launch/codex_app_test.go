@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/google/go-cmp/cmp"
@@ -3364,6 +3365,26 @@ func TestCodexAppRunRestartsRunningAppWhenConfirmed(t *testing.T) {
 	if quitCalls != 1 || openCalls != 1 {
 		t.Fatalf("quit/open calls = %d/%d, want 1/1", quitCalls, openCalls)
 	}
+}
+
+func TestCodexAppExitWaitHonorsDeadlineBetweenPolls(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const timeout = 50 * time.Millisecond
+		ctx, stop := codexAppExitContext(timeout, nil)
+		defer stop()
+		start := time.Now()
+		probes := 0
+		err := waitForCodexAppCondition(ctx, func() (bool, error) {
+			probes++
+			return false, nil
+		})
+		if err == nil || !errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			t.Fatalf("expected quit timeout, got %v (context %v)", err, ctx.Err())
+		}
+		if elapsed := time.Since(start); elapsed != timeout || probes != 1 {
+			t.Fatalf("waited %v and probed %d times, want %v and one probe", elapsed, probes, timeout)
+		}
+	})
 }
 
 func TestCodexAppRunWaitsForGracefulExitBeforeReopening(t *testing.T) {

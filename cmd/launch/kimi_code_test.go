@@ -29,9 +29,7 @@ for arg in "$@"; do
 done
 exit 0
 `, logPath)
-	if err := os.WriteFile(filepath.Join(dir, "kimi"), []byte(script), 0o755); err != nil {
-		t.Fatalf("failed to write fake kimi: %v", err)
-	}
+	linkScript(t, filepath.Join(dir, "kimi"), script)
 }
 
 func readKimiCodeConfig(t *testing.T, path string) map[string]any {
@@ -852,9 +850,7 @@ for arg in "$@"; do
 done
 exit 0
 `, logPath)
-	if err := os.WriteFile(filepath.Join(tmpDir, "kimi"), []byte(script), 0o755); err != nil {
-		t.Fatalf("failed to write fake kimi: %v", err)
-	}
+	linkScript(t, filepath.Join(tmpDir, "kimi"), script)
 	writeFakeBinary(t, tmpDir, "curl")
 	writeFakeBinary(t, tmpDir, "bash")
 	t.Setenv("PATH", tmpDir)

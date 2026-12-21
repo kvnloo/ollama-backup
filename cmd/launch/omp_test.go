@@ -20,7 +20,7 @@ func TestMain(m *testing.M) {
 		runOMPTestHelper()
 		return
 	}
-	cleanup, err := setupScriptCache()
+	cleanup, err := setupScriptLauncher()
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
@@ -123,11 +123,15 @@ func TestOMPRun_WebSearchPluginLifecycle(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		dst := filepath.Join(dir, ompExecutableNames()[0])
+		if err := os.Link(src, dst); err == nil {
+			return
+		}
+		// The binary and the test directory may be on different volumes.
 		data, err := os.ReadFile(src)
 		if err != nil {
 			t.Fatal(err)
 		}
-		dst := filepath.Join(dir, ompExecutableNames()[0])
 		if err := os.WriteFile(dst, data, 0o755); err != nil {
 			t.Fatal(err)
 		}

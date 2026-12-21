@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"slices"
 	"strings"
@@ -60,12 +61,8 @@ if [ "$#" = 0 ]; then echo launched >> %q; echo "launch=$OLLAMA_LAUNCH_PI" >> %q
 if [ "$1 $2 $3 $4" = "--provider ollama --model ollama/cloud/fixture" ]; then echo "launch=$OLLAMA_LAUNCH_PI" >> %q; exit 0; fi
 exit 1
 `, logPath, logPath, logPath, logPath, logPath)
-	if err := os.WriteFile(filepath.Join(root, "pi"), []byte(script), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(root, "npm"), []byte("#!/bin/sh\necho '{}'\n"), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	linkScript(t, filepath.Join(root, "pi"), script)
+	linkScript(t, filepath.Join(root, "npm"), "#!/bin/sh\necho '{}'\n")
 	t.Setenv("PATH", root)
 	t.Setenv("OLLAMA_LAUNCH_PI", "0")
 	t.Setenv("FORCE_COLOR", "1")
@@ -199,15 +196,34 @@ func TestPiOfflineSetup(t *testing.T) {
 }
 
 func TestPiNativePluginSetup(t *testing.T) {
+	const child = "OLLAMA_TEST_PI_PROFILE"
 	bin, err := exec.LookPath("pi")
-	if err != nil || checkPiVersion(bin) != nil {
+	if err != nil || (os.Getenv(child) == "" && checkPiVersion(bin) != nil) {
 		t.Skip("requires an installed Pi 1.5.2+")
 	}
 	root := t.TempDir()
-	setTestHome(t, root)
-	t.Chdir(root)
 	agent := filepath.Join(root, "agent")
-	t.Setenv("PI_CODING_AGENT_DIR", agent)
+
+	// Each case runs the installed Pi CLI several times. Use separate processes
+	// so they can run concurrently without sharing HOME, cwd or Pi settings.
+	run := t.Run
+	if os.Getenv(child) == "" {
+		run = func(name string, _ func(*testing.T)) bool {
+			return t.Run(name, func(t *testing.T) {
+				t.Parallel()
+				pattern := "^" + strings.ReplaceAll(regexp.QuoteMeta(t.Name()), "/", "$/^") + "$"
+				cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run="+pattern)
+				cmd.Env = append(os.Environ(), child+"=1")
+				if out, err := cmd.CombinedOutput(); err != nil {
+					t.Fatalf("Pi setup: %v\n%s", err, out)
+				}
+			})
+		}
+	} else {
+		setTestHome(t, root)
+		t.Chdir(root)
+		t.Setenv("PI_CODING_AGENT_DIR", agent)
+	}
 	plugin := filepath.Join(root, "plugin")
 	for _, dir := range []string{agent, plugin, filepath.Join(root, ".pi")} {
 		if err := os.Mkdir(dir, 0o700); err != nil {
@@ -234,7 +250,7 @@ func TestPiNativePluginSetup(t *testing.T) {
 		{"disabled missing checkout", map[string]any{"packages": []any{map[string]any{"source": "git:github:ollama/pi-ollama@release", "autoload": false}}}, nil},
 		{"explicit extension", map[string]any{}, []string{"-e", entry}},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
+		run(tc.name, func(t *testing.T) {
 			data, err := json.Marshal(tc.settings)
 			if err != nil {
 				t.Fatal(err)
@@ -252,7 +268,7 @@ func TestPiNativePluginSetup(t *testing.T) {
 		})
 	}
 	path := filepath.Join(agent, "settings.json")
-	t.Run("install without Git", func(t *testing.T) {
+	run("install without Git", func(t *testing.T) {
 		if runtime.GOOS == "windows" {
 			t.Skip("uses a POSIX PATH with only Node")
 		}
@@ -277,7 +293,7 @@ func TestPiNativePluginSetup(t *testing.T) {
 			t.Fatalf("Pi settings changed: %s (%v)", after, err)
 		}
 	})
-	t.Run("offline launch requires an installed extension", func(t *testing.T) {
+	run("offline launch requires an installed extension", func(t *testing.T) {
 		const missing = `{"packages":["git:github.com/ollama/pi-ollama@release"]}`
 		if err := os.WriteFile(path, []byte(missing), 0o600); err != nil {
 			t.Fatal(err)
@@ -294,7 +310,7 @@ func TestPiNativePluginSetup(t *testing.T) {
 			t.Fatalf("offline setup could not find an installed extension: %v", err)
 		}
 	})
-	t.Run("offline launch checks extensions explicitly enabled with -e", func(t *testing.T) {
+	run("offline launch checks extensions explicitly enabled with -e", func(t *testing.T) {
 		data, err := json.Marshal(map[string]any{"packages": []string{plugin}})
 		if err != nil {
 			t.Fatal(err)
@@ -311,7 +327,7 @@ func TestPiNativePluginSetup(t *testing.T) {
 			t.Fatalf("offline setup could not find the explicit extension: %v", err)
 		}
 	})
-	t.Run("configure saves the user default", func(t *testing.T) {
+	run("configure saves the user default", func(t *testing.T) {
 		const initial = `{"packages":["git:github.com/ollama/pi-ollama@release"],"defaultProvider":"other","defaultModel":"old","theme":"light","enabledModels":["other/old"]}`
 		if err := os.WriteFile(path, []byte(initial), 0o600); err != nil {
 			t.Fatal(err)
@@ -343,7 +359,7 @@ func TestPiNativePluginSetup(t *testing.T) {
 			t.Fatalf("unexpected saved settings: %s", data)
 		}
 	})
-	t.Run("malformed settings are preserved", func(t *testing.T) {
+	run("malformed settings are preserved", func(t *testing.T) {
 		const malformed = `{"theme":`
 		if err := os.WriteFile(path, []byte(malformed), 0o600); err != nil {
 			t.Fatal(err)
@@ -363,7 +379,7 @@ func TestPiNativePluginSetup(t *testing.T) {
 		{"malformed models catalog", `["other/*"]`, `{"providers":`, "manual", "models.json"},
 		{"malformed models catalog with tagged model", `["other/*"]`, `{"providers":`, "local:latest", "models.json"},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
+		run(tc.name, func(t *testing.T) {
 			files := map[string]string{
 				path:                                `{"defaultProvider":"other","defaultModel":"old","theme":"light","enabledModels":` + tc.enabled + `}`,
 				filepath.Join(agent, "models.json"): tc.models,
@@ -389,7 +405,7 @@ func TestPiNativePluginSetup(t *testing.T) {
 			}
 		})
 	}
-	t.Run("local and custom model IDs", func(t *testing.T) {
+	run("local and custom model IDs", func(t *testing.T) {
 		const models = `{"providers":{"ollama":{"baseUrl":"http://localhost:11434/v1","api":"openai-completions","apiKey":"ollama","models":[{"id":"manual"}]}}}`
 		if err := os.WriteFile(filepath.Join(agent, "models.json"), []byte(models), 0o600); err != nil {
 			t.Fatal(err)
@@ -412,7 +428,7 @@ func TestPiNativePluginSetup(t *testing.T) {
 			}
 		}
 	})
-	t.Run("install in an existing custom profile", func(t *testing.T) {
+	run("install in an existing custom profile", func(t *testing.T) {
 		if _, err := exec.LookPath("git"); err != nil {
 			t.Skip("requires Git")
 		}
