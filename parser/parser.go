@@ -206,6 +206,12 @@ func expandPaths(path, relativeDir string) ([]string, error) {
 func fileDigestMapForPaths(paths []string) (map[string]string, error) {
 	files := make(map[string]string)
 	for _, path := range paths {
+		// expandPaths keeps unmatched patterns for the model-name fallback.
+		// Windows rejects wildcards in Stat with ERROR_INVALID_NAME. Ignore
+		// the volume prefix, which can itself contain a question mark.
+		if runtime.GOOS == "windows" && strings.ContainsAny(path[len(filepath.VolumeName(path)):], "*?") {
+			return nil, &os.PathError{Op: "glob", Path: path, Err: os.ErrNotExist}
+		}
 		digests, err := fileDigestMap(path)
 		if err != nil {
 			return nil, err
