@@ -484,6 +484,7 @@ jobs:
             go.mod
             go.sum
             mlx/include/mlx/c/*.h
+            ${{ runner.os == 'macOS' && '.github/actions/test-macos/action.yml' || '' }}
       - uses: actions/setup-node@v4
         with:
           node-version: '20'
