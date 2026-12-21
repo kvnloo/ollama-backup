@@ -177,9 +177,10 @@ go test ./...
 
 On macOS, pull requests can reuse a passing run of `./mlx/...` and
 `./mlxrunner/...` when their sources, dependencies, fixtures, native libraries
-and toolchain match. The log links to that run. All other packages run fresh.
-The regular and race jobs have separate results, and both run in full nightly on
-`main`.
+and toolchain match. The log links to that run. The regular job runs all other
+packages fresh, including the benchmark checks. The race job lets Go reuse
+passing results for unchanged packages only when the native inputs also match.
+Both jobs run in full nightly on `main`.
 
 With the [MLX engine](#mlx-engine-optional) built, run both native checks locally
 with fresh results. The first command also runs each benchmark once.
