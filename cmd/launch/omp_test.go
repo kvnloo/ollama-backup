@@ -20,6 +20,11 @@ func TestMain(m *testing.M) {
 		runOMPTestHelper()
 		return
 	}
+	// The blocked probe inherits a profile fixture as TMPDIR and is killed
+	// before cleanup. It never needs a launcher in that profile.
+	if runtime.GOOS != "darwin" || os.Getenv("OLLAMA_TEST_CODEX_COMMAND_FINISHED") != "" {
+		os.Exit(m.Run())
+	}
 	cleanup, err := setupScriptLauncher()
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
