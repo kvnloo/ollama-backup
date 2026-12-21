@@ -22,16 +22,20 @@ func TestRelativeAttentionPrefill(t *testing.T) {
 					return x.Slice(mlx.Slice(), mlx.Slice(), mlx.Slice(3, queries+3), mlx.Slice())
 				}
 				q, table, sink = crop(q), crop(table), crop(sink)
-				pos := mlx.Arange(float64(keys-queries), float64(keys), 1, mlx.DTypeInt32).Reshape(1, 1, queries, 1)
-				distance := pos.Subtract(mlx.Arange(0, float64(keys), 1, mlx.DTypeInt32))
-				index := mlx.Clip(distance, mlx.FromValue(0), mlx.FromValue(distances-1))
-				relative := mlx.Where(distance.Equal(index), table.TakeAlongAxis(index, -1).AsType(mlx.DTypeFloat32), mlx.FromValue(float32(0)))
-				bias := relative.Subtract(sink.AsType(mlx.DTypeFloat32))
-				inf := mlx.FromValue(float32(math.Inf(-1)))
-				bias = mlx.Where(distance.Less(mlx.FromValue(0)), inf, bias)
-				if window > 0 {
-					bias = mlx.Where(mlx.FromValue(window-1).Less(distance), inf, bias)
-				}
+				// Retain just the dense bias for both reference runs.
+				bias := mlx.ScopedArrays(func() []*mlx.Array {
+					pos := mlx.Arange(float64(keys-queries), float64(keys), 1, mlx.DTypeInt32).Reshape(1, 1, queries, 1)
+					distance := pos.Subtract(mlx.Arange(0, float64(keys), 1, mlx.DTypeInt32))
+					index := mlx.Clip(distance, mlx.FromValue(0), mlx.FromValue(distances-1))
+					relative := mlx.Where(distance.Equal(index), table.TakeAlongAxis(index, -1).AsType(mlx.DTypeFloat32), mlx.FromValue(float32(0)))
+					bias := relative.Subtract(sink.AsType(mlx.DTypeFloat32))
+					inf := mlx.FromValue(float32(math.Inf(-1)))
+					bias = mlx.Where(distance.Less(mlx.FromValue(0)), inf, bias)
+					if window > 0 {
+						bias = mlx.Where(mlx.FromValue(window-1).Less(distance), inf, bias)
+					}
+					return []*mlx.Array{bias}
+				})[0]
 				for _, dtype := range []mlx.DType{mlx.DTypeBFloat16, mlx.DTypeFloat32} {
 					query := q.AsType(dtype)
 					got := relativePositionAttention(query, k, v, table, sink, window, scale)
@@ -55,12 +59,15 @@ func TestRelativeAttentionPrefill(t *testing.T) {
 			{320, 1543, 0},
 			{400, 1400, 1024},
 			{400, 1423, 1024},
-			{1023, 1120, 1024},
 			{1024, 1120, 1024},
-			{1089, 2110, 1024},
 		} {
 			check(tc.queries, tc.keys, 24, 8, 128, 1024, tc.window)
 		}
+		// The dense reference scales with heads × queries × keys. Two KV
+		// heads retain cross-head strides and the same 3:1 sharing while
+		// crossing the 1024-token window and query tile boundaries.
+		check(1023, 1120, 6, 2, 128, 1024, 1024)
+		check(1089, 2110, 6, 2, 128, 1024, 1024)
 		// Vary the table and the window independently, including a single
 		// learned distance, and exercise MHA and GQA with different head widths.
 		check(75, 135, 4, 4, 64, 1, 31)

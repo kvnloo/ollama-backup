@@ -21,15 +21,15 @@ func requireRowsMatchAlone(t *mlxtest.T, label string, x *mlx.Array, product fun
 			t.Fatalf("%s: one-row launch declined", label)
 		}
 	}
+	// Compare the entire prefix in one device reduction per launch.
+	want := mlx.Concatenate(alone, 0)
 	for rows := 1; rows <= x.Dim(0); rows++ {
 		all := product(x.Slice(mlx.Slice(0, rows), mlx.Slice()))
 		if all == nil {
 			t.Fatalf("%s: %d-row launch declined", label, rows)
 		}
-		for m := range rows {
-			if err := requireExact(fmt.Sprintf("%s rows=%d row %d", label, rows, m), all.Slice(mlx.Slice(m, m+1), mlx.Slice()), alone[m]); err != nil {
-				t.Fatal(err)
-			}
+		if err := requireExact(fmt.Sprintf("%s rows=%d", label, rows), all, want.Slice(mlx.Slice(0, rows), mlx.Slice())); err != nil {
+			t.Fatal(err)
 		}
 	}
 }
@@ -56,9 +56,10 @@ func TestShortProductsRowsMatchAlone(t *testing.T) {
 			})
 		})
 		mlx.Scoped(func() {
-			// Vocabulary-sized products take several columns per SIMD group,
-			// and up to vocabularyRows rows.
-			w := draftTestValues(rng, 0.02, 40000, width)
+			// Keep the model width and vocabulary launch (>=32768 columns).
+			// The period is coprime to the width so every weight row differs.
+			const vocab = 40000
+			w := patternArray(mlx.DTypeBFloat16, []int{vocab, width}, 0, 0.000002, 7919, vocab+1)
 			x := draftTestValues(rng, 1, vocabularyRows, width)
 			requireRowsMatchAlone(t, "capped vocabulary", x, func(x *mlx.Array) *mlx.Array { return shortMatmulSoftcap(x, w, 30) })
 			requireRowsMatchAlone(t, "vocabulary", x, func(x *mlx.Array) *mlx.Array { return shortMatmulSoftcap(x, w, 0) })

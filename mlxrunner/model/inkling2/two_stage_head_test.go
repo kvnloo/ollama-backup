@@ -105,10 +105,12 @@ func TestTwoStageHeadMatchesBF16Head(t *testing.T) {
 		requireMetal(t)
 		rng := rand.New(rand.NewPCG(101, 103))
 		const k = 40
+		// Nine slices at model width still span two threadgroups in the
+		// first top-k pass, which processes eight slices per threadgroup.
 		sizes := []struct {
 			vocab, width int
 			scale        float64
-		}{{2048, 256, 0.5}, {16384, 2304, 0.05}}
+		}{{2048, 256, 0.5}, {9 * topKSlice, 2304, 0.05}}
 		shapes := [][2]int{{1, 1}, {1, 4}, {1, 8}, {9, 1}, {2, 8}, {3, 8}, {4, 7}, {batchedRequests, shortTargetRows}}
 		for _, size := range sizes {
 			weight := tiedRows(rng, size.scale, size.vocab, size.width)

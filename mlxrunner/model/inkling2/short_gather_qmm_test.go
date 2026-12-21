@@ -93,7 +93,9 @@ func TestShortGatherQMM(t *testing.T) {
 					quantize = func(x *mlx.Array) *mlx.Array { return mlx.MXFP8Quantize(x, mlx.DTypeFloat32) }
 				}
 				random := rand.New(rand.NewPCG(5, 9))
-				const experts, topK, channels = 128, 8, 256
+				// Four tiles even with the widest 16-channel launch. Keep the
+				// real input widths, which determine the lane count.
+				const experts, topK, channels = 128, 8, 64
 				// Inkling's gate/up product reads one vector per row, its down
 				// product one per route.
 				generation, _ := mlx.AppleGPU(mlx.KernelArchitecture())
@@ -110,11 +112,7 @@ func TestShortGatherQMM(t *testing.T) {
 							continue
 						}
 						for _, pattern := range []string{"spread", "random", "hot"} {
-							values := make([]float32, rows*shape.vectors*shape.width)
-							for i := range values {
-								values[i] = float32(random.NormFloat64())
-							}
-							raw := mlx.FromValues(values, rows, shape.vectors, 1, shape.width)
+							raw := normalTestValues(random, 1, rows, shape.vectors, 1, shape.width)
 							ids := shortGatherRoutes(random, pattern, rows, topK, experts)
 							// The products of quantized activations and their sums
 							// within a lane's 8 values are exact in FP32, so on M5

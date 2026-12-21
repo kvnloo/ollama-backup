@@ -36,11 +36,16 @@ func patternArray(dtype mlx.DType, shape []int, bias, scale float32, stride, mod
 		size *= dim
 	}
 	m := mlx.FromValue(modulus)
-	lattice := mlx.Arange(0, float64(size), 1, mlx.DTypeInt32).Remainder(m).
+	// Build one period and repeat it in the requested dtype. This avoids
+	// materializing several full-sized int32 arrays for each large weight.
+	lattice := mlx.Arange(0, float64(min(size, modulus)), 1, mlx.DTypeInt32).
 		Multiply(mlx.FromValue(stride % modulus)).Remainder(m).
 		Subtract(mlx.FromValue(modulus / 2))
-	values := lattice.AsType(mlx.DTypeFloat32).Multiply(mlx.FromValue(scale)).Add(mlx.FromValue(bias))
-	return values.Reshape(shape...).AsType(dtype)
+	values := lattice.AsType(mlx.DTypeFloat32).Multiply(mlx.FromValue(scale)).Add(mlx.FromValue(bias)).AsType(dtype)
+	if size > modulus {
+		values = mlx.Tile(values, []int32{int32((size + modulus - 1) / modulus)}).Slice(mlx.Slice(0, size))
+	}
+	return values.Reshape(shape...)
 }
 
 // requireAbsolute compares two arrays within tol after widening to float32.
