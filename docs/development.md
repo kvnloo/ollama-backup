@@ -169,38 +169,10 @@ docker build --build-arg FLAVOR=rocm .
 
 ## Running tests
 
-Run the Go tests from the repository root.
+To run tests, use `go test`:
 
 ```shell
 go test ./...
-```
-
-Linux and Windows PR jobs reuse successful results per Go package. A source
-change reruns the package and its dependents, including test-only imports.
-Editing a test reruns its package. Changes to shared inputs such as test
-fixtures, module pins or native headers trigger a full run. The logs link to
-the original runs. All packages run fresh nightly on `main`.
-
-To run the full suite locally with fresh results and one iteration of every
-benchmark, use the same flags as CI.
-
-```shell
-go test -count=1 ./... -args '-test.bench=.' '-test.benchtime=1x'
-```
-
-On macOS, pull requests can reuse a passing run of `./mlx/...` and
-`./mlxrunner/...` when their sources, dependencies, fixtures, native libraries
-and toolchain match. The log links to that run. The regular job runs all other
-packages fresh, including the benchmark checks. The race job lets Go reuse
-passing results for unchanged packages only when the native inputs also match.
-Both jobs run in full nightly on `main`.
-
-With the [MLX engine](#mlx-engine-optional) built, run both native checks locally
-with fresh results. The first command also runs each benchmark once.
-
-```shell
-OLLAMA_TEST_REQUIRE_MLX=1 go test -count=1 ./mlx/... ./mlxrunner/... -args '-test.bench=.' '-test.benchtime=1x'
-OLLAMA_TEST_REQUIRE_MLX=1 GORACE=atexit_sleep_ms=0 go test -race -count=1 ./mlx/... ./mlxrunner/...
 ```
 
 ## Library detection
