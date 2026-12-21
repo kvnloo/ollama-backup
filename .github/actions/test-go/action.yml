@@ -51,11 +51,13 @@ runs:
           # compiles every package there anyway, so a subset saves little.
           time go test -count=1 ./server ./cmd/launch ./...
         else
-          # Exercise Metal compilation, model loading, attention and cache
-          # restore without compiling every model's GPU kernels on the small Mac.
+          # The MLX core and the largest model run in full, one at a time: the
+          # small Mac compiles their Metal kernels serially anyway.
           time {
+            go test -count=1 ./mlx
+            go test -count=1 ./mlxrunner/model/inkling2
             go test -count=1 ./app/... ./discover
-            go test -count=1 -run 'Darwin|MacBundle|LoadUncachedSafetensors|KernelAtomicZeroedOutputs|GELUCompiledMatchesEager|OrderedSnapshotSurvivesOverwrite|RelativeAttentionMatchesSerialAfterCacheRestore' \
-              ./cmd/launch ./mlx ./mlxrunner/cache ./mlxrunner/model/inkling2
+            go test -count=1 -run 'Darwin|MacBundle|LoadUncachedSafetensors|OrderedSnapshotSurvivesOverwrite' \
+              ./cmd/launch ./mlxrunner/cache
           }
         fi
