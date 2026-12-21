@@ -1,9 +1,9 @@
-name: Warm Go build caches
+name: Run fresh Go tests and warm caches
 
 # Pull requests can restore caches from main, but not from other PRs.
 # Populate the same keys as test.yaml when the toolchain or modules change.
 on:
-  # Exercise both Metal suites from scratch daily, including unchanged code.
+  # Exercise every suite from scratch daily, including unchanged code.
   schedule:
     - cron: '27 6 * * *'
   push:
@@ -13,6 +13,7 @@ on:
       - go.sum
       - 'mlx/include/mlx/c/*.h'
       - .github/workflows/go-cache.yaml
+      - '.github/actions/test-go/**'
       - '.github/actions/test-macos/**'
       - .github/scripts/prepare_mlx_darwin.sh
 
@@ -44,29 +45,33 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
-        id: go
         with:
           go-version-file: go.mod
           cache-dependency-path: |
             ${{ matrix.dependencies }}
             ${{ runner.os == 'macOS' && matrix.race && '.github/actions/test-macos/action.yml' || '' }}
       - uses: actions/setup-node@v4
-        if: runner.os == 'macOS' || steps.go.outputs.cache-hit != 'true'
         with:
           node-version: '20'
-      - name: Build embedded UI
-        if: runner.os == 'macOS' || steps.go.outputs.cache-hit != 'true'
+      - name: Install UI dependencies
         working-directory: ./app/ui/app
+        run: npm ci
+      - name: Generate the same files as the regular PR jobs
+        if: ${{ !matrix.race }}
         run: |
-          npm ci
-          npm run build
+          go install github.com/tkrajina/typescriptify-golang-structs/tscriptify@latest
+          go generate ./...
+      - name: Build embedded UI for race tests
+        if: matrix.race
+        working-directory: ./app/ui/app
+        run: npm run build
       - name: Run full macOS suite
         if: runner.os == 'macOS'
         uses: ./.github/actions/test-macos
         with:
           race: ${{ matrix.race }}
-      - name: Compile test packages
-        if: runner.os != 'macOS' && steps.go.outputs.cache-hit != 'true'
-        env:
-          GORACE: atexit_sleep_ms=0
-        run: go test ${{ matrix.race && '-race' || '' }} -run '^$' ./...
+      - name: Run full Linux or Windows suite
+        if: runner.os != 'macOS'
+        uses: ./.github/actions/test-go
+        with:
+          race: ${{ matrix.race }}

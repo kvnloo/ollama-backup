@@ -457,9 +457,7 @@ jobs:
         uses: ./.github/actions/test-macos
       - name: go test
         if: ${{ !cancelled() && runner.os != 'macOS' }}
-        # -bench makes go test serialize all packages after the last build.
-        # Pass the smoke run to the test binaries so packages can overlap.
-        run: go test -count=1 ./... -args '-test.bench=.' '-test.benchtime=1x'
+        uses: ./.github/actions/test-go
 
       - name: go test app with live updater tag
         if: ${{ needs.changes.outputs.app_changed == 'True' && contains(fromJSON('["macos-latest","windows-latest"]'), matrix.os) }}
@@ -502,7 +500,6 @@ jobs:
           race: 'true'
       - name: go test -race
         if: runner.os != 'macOS'
-        env:
-          # Avoid a one-second sleep at exit in every test and helper process.
-          GORACE: atexit_sleep_ms=0
-        run: go test -race -count=1 ./...
+        uses: ./.github/actions/test-go
+        with:
+          race: 'true'

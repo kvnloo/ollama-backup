@@ -1,0 +1,26 @@
+name: Test Go packages on Linux and Windows
+description: Run packages whose source, test inputs or dependencies changed.
+inputs:
+  race:
+    description: Run the race detector instead of benchmark smoke checks
+    default: 'false'
+
+runs:
+  using: composite
+  steps:
+    # Each successful job publishes a small manifest. A previous manifest is
+    # only a candidate. The script checks every package's inputs before reuse.
+    - name: Restore passing Go results
+      uses: actions/cache@v4
+      with:
+        path: ${{ runner.temp }}/go-passed.json
+        key: go-passed-${{ runner.os }}-${{ runner.arch }}-${{ inputs.race }}-${{ github.run_id }}-${{ github.run_attempt }}
+        restore-keys: |
+          go-passed-${{ runner.os }}-${{ runner.arch }}-${{ inputs.race }}-
+
+    - name: Run Go tests
+      shell: bash
+      env:
+        RACE: ${{ inputs.race }}
+        GORACE: atexit_sleep_ms=0
+      run: python .github/actions/test-go/run.py
