@@ -417,11 +417,6 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: 'go.mod'
-          cache-dependency-path: |
-            go.sum
-            LLAMA_CPP_VERSION
-            MLX_VERSION
-            MLX_C_VERSION
       - uses: actions/setup-node@v4
         with:
           node-version: '20'
@@ -463,9 +458,9 @@ jobs:
 
       - name: go test
         if: always()
-        # Smoke-run each benchmark once to catch panics and bit rot; this does
-        # not assert timings. -benchtime without -bench is inert.
-        run: go test -count=1 -bench=. -benchtime=1x ./...
+        # -bench makes go test serialize all packages after the last build.
+        # Pass the smoke run to the test binaries so packages can overlap.
+        run: go test -count=1 ./... -args -test.bench=. -test.benchtime=1x
 
       - name: go test app with live updater tag
         if: ${{ needs.changes.outputs.app_changed == 'True' && contains(fromJSON('["macos-latest","windows-latest"]'), matrix.os) }}
@@ -485,11 +480,11 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: 'go.mod'
+          # Include go.mod to give race-instrumented builds a separate cache
+          # from the regular job, which uses setup-go's default go.sum key.
           cache-dependency-path: |
+            go.mod
             go.sum
-            LLAMA_CPP_VERSION
-            MLX_VERSION
-            MLX_C_VERSION
       - name: Cache MLX Darwin release payload
         if: ${{ startsWith(matrix.os, 'macos') }}
         uses: actions/cache@v4
@@ -511,4 +506,7 @@ jobs:
           npm ci
           npm run build
       - name: go test -race
+        env:
+          # Avoid a one-second sleep at exit in every test and helper process.
+          GORACE: atexit_sleep_ms=0
         run: go test -race -count=1 ./...

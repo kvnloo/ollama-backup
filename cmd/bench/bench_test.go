@@ -156,7 +156,6 @@ func createMockOllamaServer(t *testing.T, opts mockServerOptions) *httptest.Serv
 					resp.Metrics.PromptEvalCount = opts.promptEvalCount(req)
 				}
 				writeJSON(w, resp)
-				time.Sleep(10 * time.Millisecond)
 			}
 
 		case "/api/generate":
