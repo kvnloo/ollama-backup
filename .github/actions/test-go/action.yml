@@ -9,7 +9,7 @@ runs:
   using: composite
   steps:
     # Each successful job publishes a small manifest. A previous manifest is
-    # only a candidate. The script checks every package's inputs before reuse.
+    # only a candidate. Check every package's inputs before reuse.
     - name: Restore passing Go results
       uses: actions/cache@v4
       with:
@@ -23,4 +23,4 @@ runs:
       env:
         RACE: ${{ inputs.race }}
         GORACE: atexit_sleep_ms=0
-      run: python .github/actions/test-go/run.py
+      run: go run ./.github/actions/test-go
