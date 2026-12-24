@@ -1349,82 +1349,24 @@ func TestSchedNeedsReloadIgnoresAutomaticUseMMapDefault(t *testing.T) {
 }
 
 func TestAutomaticGenerationBatch(t *testing.T) {
-	tests := []struct {
-		name         string
-		effectiveCtx int
-		predicted    uint64
-		available    uint64
-		flash        ml.FlashAttentionType
-		gpus         []ml.DeviceInfo
-		want         int
+	cuda := []ml.DeviceInfo{{DeviceID: ml.DeviceID{Library: "CUDA"}, FreeMemory: 6 * format.GibiByte}}
+	for _, tt := range []struct {
+		name                  string
+		automatic, completion bool
+		flash                 ml.FlashAttentionType
+		context, batch, want  int
 	}{
-		{
-			name:         "small context keeps default",
-			effectiveCtx: 4096,
-			flash:        ml.FlashAttentionAuto,
-			want:         512,
-		},
-		{
-			name:         "medium context uses 1024 with unknown memory",
-			effectiveCtx: 32768,
-			flash:        ml.FlashAttentionAuto,
-			want:         1024,
-		},
-		{
-			name:         "large context uses 2048 with headroom",
-			effectiveCtx: 131072,
-			predicted:    8 * format.GibiByte,
-			available:    14 * format.GibiByte,
-			flash:        ml.FlashAttentionAuto,
-			want:         2048,
-		},
-		{
-			name:         "large context steps down to 1024 without 2048 headroom",
-			effectiveCtx: 131072,
-			predicted:    9 * format.GibiByte,
-			available:    14 * format.GibiByte,
-			flash:        ml.FlashAttentionAuto,
-			want:         1024,
-		},
-		{
-			name:         "large context steps down to 1024 for headroom",
-			effectiveCtx: 131072,
-			predicted:    8 * format.GibiByte,
-			available:    11 * format.GibiByte,
-			flash:        ml.FlashAttentionAuto,
-			want:         1024,
-		},
-		{
-			name:         "medium context steps down to 512 for headroom",
-			effectiveCtx: 32768,
-			predicted:    8500 * format.MebiByte,
-			available:    11 * format.GibiByte,
-			flash:        ml.FlashAttentionAuto,
-			want:         512,
-		},
-		{
-			name:         "flash attention disabled suppresses promotion",
-			effectiveCtx: 131072,
-			predicted:    8 * format.GibiByte,
-			available:    14 * format.GibiByte,
-			flash:        ml.FlashAttentionDisabled,
-			gpus:         []ml.DeviceInfo{{DeviceID: ml.DeviceID{Library: "CUDA"}, FreeMemory: 14 * format.GibiByte}},
-			want:         512,
-		},
-		{
-			name:         "constrained CUDA without flash attention uses smaller batch",
-			effectiveCtx: 131072,
-			predicted:    3 * format.GibiByte,
-			available:    6 * format.GibiByte,
-			flash:        ml.FlashAttentionDisabled,
-			gpus:         []ml.DeviceInfo{{DeviceID: ml.DeviceID{Library: "CUDA"}, FreeMemory: 6 * format.GibiByte}},
-			want:         256,
-		},
-	}
-
-	for _, tt := range tests {
+		{"use llama-server defaults", true, true, ml.FlashAttentionAuto, 131072, 512, 0},
+		{"constrained CUDA without flash attention", true, true, ml.FlashAttentionDisabled, 131072, 512, 256},
+		{"small context", true, true, ml.FlashAttentionDisabled, 4096, 512, 0},
+		{"explicit batch", false, true, ml.FlashAttentionDisabled, 131072, 128, 128},
+		{"non-generation", true, false, ml.FlashAttentionAuto, 131072, 8192, 8192},
+	} {
 		t.Run(tt.name, func(t *testing.T) {
-			require.Equal(t, tt.want, automaticGenerationBatch(tt.effectiveCtx, tt.predicted, tt.available, tt.flash, tt.gpus))
+			req := LlmRequest{numBatchAuto: tt.automatic}
+			req.opts.NumBatch = tt.batch
+			req.applyAutomaticGenerationBatch(tt.completion, tt.context, tt.flash, cuda)
+			require.Equal(t, tt.want, req.opts.NumBatch)
 		})
 	}
 }
@@ -2219,7 +2161,7 @@ func TestSchedLoadOOMReducesAutomaticContextBeforeRetry(t *testing.T) {
 	needEvict = s.load(scenario.req, systemInfo, gpus, true)
 	require.False(t, needEvict, "second load OOM should not ask for another eviction")
 	require.Equal(t, []int{4096, 4096}, seenNumCtx)
-	require.Equal(t, []int{2048, 512}, seenNumBatch)
+	require.Equal(t, []int{0, 0}, seenNumBatch)
 	require.Equal(t, []bool{true, false}, seenFit)
 	select {
 	case err := <-scenario.req.errCh:

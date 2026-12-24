@@ -625,9 +625,9 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 			}
 
 			loadGpus, launchOpts = selectLlamaServerPlacement(systemInfo, gpus, fullPredicted, req.opts)
-			availableForBatch, _, systemLimited := availableMemoryForPlacement(systemInfo, loadGpus, launchOpts)
+			freeMemory, gpuFreeMemory, systemLimited := availableMemoryForPlacement(systemInfo, loadGpus, launchOpts)
 			flashAttention := llm.LlamaServerFlashAttention(loadGpus)
-			req.applyAutomaticGenerationBatch(completion, fullCtx, predicted, availableForBatch, flashAttention, loadGpus)
+			req.applyAutomaticGenerationBatch(completion, fullCtx, flashAttention, loadGpus)
 			launchOpts.NumBatch = req.opts.NumBatch
 			var batchMemory uint64
 			launchOpts.NumBatch, batchMemory = llm.LlamaServerBatch(f, launchOpts, completion)
@@ -641,7 +641,6 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 			// llama-server auto-detects layers based on available VRAM, so if
 			// we predict it won't fit, evict before spawning.
 			if requireFull && !explicitPartialGPUOffload(launchOpts, f) && len(s.loaded) > 0 && len(loadGpus) > 0 {
-				freeMemory, gpuFreeMemory, systemLimited := availableMemoryForPlacement(systemInfo, loadGpus, launchOpts)
 				// Use 80% of free memory as threshold to leave headroom.
 				if predictedForLoad > freeMemory*80/100 {
 					slog.Info("llama-server model predicted to exceed available memory, evicting",
@@ -671,7 +670,7 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 					// Windows counts GPU memory against RAM plus the page file.
 					commit = systemInfo.FreeSwap
 				}
-				loadGpus, fitContext = limitFit(loadGpus, predictedForLoad, availableForBatch, commit, systemLimited)
+				loadGpus, fitContext = limitFit(loadGpus, predictedForLoad, freeMemory, commit, systemLimited)
 			}
 
 			launchOpts = s.applyLlamaServerMmapDefaults(req, launchOpts, systemInfo, loadGpus, f, numParallel)
@@ -930,43 +929,17 @@ func effectiveLlamaServerContext(numCtx int, f *gguf.Model, numParallel int) int
 	return effectiveModelContext(numCtx, f) * max(numParallel, 1)
 }
 
-const (
-	llamaServerGenerationBatchDefault     = 512
-	llamaServerGenerationBatchConstrained = 256
-	llamaServerGenerationBatchMedium      = 1024
-	llamaServerGenerationBatchLarge       = 2048
-
-	llamaServerGenerationBatchMediumHeadroomPercent = 75
-	llamaServerGenerationBatchLargeHeadroomPercent  = 60
-)
-
-func (req *LlmRequest) applyAutomaticGenerationBatch(completion bool, effectiveCtx int, predictedVRAM, availableMemory uint64, flashAttention ml.FlashAttentionType, gpus []ml.DeviceInfo) {
+func (req *LlmRequest) applyAutomaticGenerationBatch(completion bool, effectiveCtx int, flashAttention ml.FlashAttentionType, gpus []ml.DeviceInfo) {
 	if !completion || !req.numBatchAuto {
 		return
 	}
 
-	req.opts.NumBatch = automaticGenerationBatch(effectiveCtx, predictedVRAM, availableMemory, flashAttention, gpus)
-}
-
-func automaticGenerationBatch(effectiveCtx int, predictedVRAM, availableMemory uint64, flashAttention ml.FlashAttentionType, gpus []ml.DeviceInfo) int {
-	if flashAttention == ml.FlashAttentionDisabled && hasCUDADevice(gpus) {
-		if constrainedCUDAWithoutFlashAttention(effectiveCtx, gpus) {
-			return llamaServerGenerationBatchConstrained
-		}
-		return llamaServerGenerationBatchDefault
+	// Let llama-server choose both batch sizes. Keep the smaller physical
+	// batch on low-memory CUDA devices without flash attention.
+	req.opts.NumBatch = 0
+	if flashAttention == ml.FlashAttentionDisabled && constrainedCUDAWithoutFlashAttention(effectiveCtx, gpus) {
+		req.opts.NumBatch = 256
 	}
-
-	batch := generationBatchForContext(effectiveCtx)
-	for batch > llamaServerGenerationBatchDefault && !generationBatchFits(batch, predictedVRAM, availableMemory) {
-		batch = nextLowerGenerationBatch(batch)
-	}
-	return batch
-}
-
-func hasCUDADevice(gpus []ml.DeviceInfo) bool {
-	return slices.ContainsFunc(gpus, func(gpu ml.DeviceInfo) bool {
-		return gpu.Library == "CUDA"
-	})
 }
 
 func constrainedCUDAWithoutFlashAttention(effectiveCtx int, gpus []ml.DeviceInfo) bool {
@@ -983,53 +956,6 @@ func constrainedCUDAWithoutFlashAttention(effectiveCtx int, gpus []ml.DeviceInfo
 		}
 		return memory > 0 && memory <= 8*format.GibiByte
 	})
-}
-
-func generationBatchForContext(effectiveCtx int) int {
-	switch {
-	case effectiveCtx > 32768:
-		return llamaServerGenerationBatchLarge
-	case effectiveCtx > 4096:
-		return llamaServerGenerationBatchMedium
-	default:
-		return llamaServerGenerationBatchDefault
-	}
-}
-
-func generationBatchFits(batch int, predictedVRAM, availableMemory uint64) bool {
-	if predictedVRAM == 0 || availableMemory == 0 {
-		return true
-	}
-
-	threshold := availableMemory * 80 / 100
-	if predictedVRAM > threshold {
-		return false
-	}
-	if !generationBatchHasHeadroom(batch, predictedVRAM, availableMemory) {
-		return false
-	}
-
-	return llm.LlamaServerBatchMemory(batch) <= threshold-predictedVRAM
-}
-
-func generationBatchHasHeadroom(batch int, predictedVRAM, availableMemory uint64) bool {
-	switch {
-	case batch >= llamaServerGenerationBatchLarge:
-		return predictedVRAM <= availableMemory*llamaServerGenerationBatchLargeHeadroomPercent/100
-	case batch >= llamaServerGenerationBatchMedium:
-		return predictedVRAM <= availableMemory*llamaServerGenerationBatchMediumHeadroomPercent/100
-	default:
-		return true
-	}
-}
-
-func nextLowerGenerationBatch(batch int) int {
-	switch {
-	case batch > llamaServerGenerationBatchMedium:
-		return llamaServerGenerationBatchMedium
-	default:
-		return llamaServerGenerationBatchDefault
-	}
 }
 
 func availableMemoryForLoad(systemInfo ml.SystemInfo, gpus []ml.DeviceInfo) (available, gpuFree uint64, systemLimited bool) {
