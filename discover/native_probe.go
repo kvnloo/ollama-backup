@@ -48,6 +48,29 @@ type nativeProbeResult struct {
 	Devices []nativeProbeDevice `json:"devices"`
 }
 
+type adapterMemory struct {
+	pciID, description string
+	used               uint64
+}
+
+// Prefer a physical adapter match. When the driver omits the PCI address,
+// keep the highest reading for cards with the same description.
+func (d nativeProbeDevice) adapterMemoryUsed(adapters []adapterMemory) uint64 {
+	if d.Integrated {
+		return 0
+	}
+	var fallback uint64
+	for _, a := range adapters {
+		if d.DeviceID != "" && strings.EqualFold(d.DeviceID, a.pciID) {
+			return a.used
+		}
+		if d.Description == a.description {
+			fallback = max(fallback, a.used)
+		}
+	}
+	return fallback
+}
+
 type ggmlBackendDevCaps struct {
 	Async             uint8
 	HostBuffer        uint8

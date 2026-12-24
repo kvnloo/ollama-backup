@@ -53,9 +53,7 @@ func runPlatformNativeProbe(ctx context.Context, libDirs []string) ([]nativeProb
 	devices := mergeNativeProbeDevices(mergeNativeProbeDevices(ggmlDevices, cudaDevices), rocmDevices)
 	if len(devices) > 0 {
 		for i := range devices {
-			if !devices[i].Integrated {
-				devices[i].UsedMemory = used[devices[i].Description]
-			}
+			devices[i].UsedMemory = devices[i].adapterMemoryUsed(used)
 		}
 		return devices, nil
 	}

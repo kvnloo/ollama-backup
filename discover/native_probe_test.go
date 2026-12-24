@@ -7,6 +7,32 @@ import (
 	"github.com/ollama/ollama/ml"
 )
 
+func TestAdapterMemoryUsed(t *testing.T) {
+	const name = "NVIDIA GeForce RTX 4090"
+	adapters := []adapterMemory{
+		{pciID: "0000:01:00.0", description: name, used: 8 << 30},
+		{pciID: "0000:0a:00.0", description: name, used: 0},
+		{description: "other GPU", used: 12 << 30},
+	}
+	for _, tt := range []struct {
+		name string
+		gpu  nativeProbeDevice
+		want uint64
+	}{
+		{"busy card", nativeProbeDevice{Description: name, DeviceID: "0000:01:00.0"}, 8 << 30},
+		{"idle identical card", nativeProbeDevice{Description: name, DeviceID: "0000:0A:00.0"}, 0},
+		{"no PCI address", nativeProbeDevice{Description: name}, 8 << 30},
+		{"no adapter address", nativeProbeDevice{Description: "other GPU", DeviceID: "0000:03:00.0"}, 12 << 30},
+		{"integrated", nativeProbeDevice{Description: name, DeviceID: "0000:01:00.0", Integrated: true}, 0},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := tt.gpu.adapterMemoryUsed(adapters); got != tt.want {
+				t.Fatalf("memory used = %d, want %d", got, tt.want)
+			}
+		})
+	}
+}
+
 func TestGGMLBackendDevPropsLayout(t *testing.T) {
 	if unsafe.Sizeof(uintptr(0)) != 8 {
 		t.Skip("GGML probe layout assertions are for 64-bit builds")

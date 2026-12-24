@@ -13,6 +13,11 @@ var (
 	createDXGIFactory1 = windows.NewLazySystemDLL("dxgi.dll").NewProc("CreateDXGIFactory1")
 	iidIDXGIFactory1   = windows.GUID{Data1: 0x770aae78, Data2: 0xf26f, Data3: 0x4dba, Data4: [8]byte{0xa8, 0x29, 0x25, 0x3c, 0x83, 0xd1, 0xb3, 0x87}}
 
+	gdi32                     = windows.NewLazySystemDLL("gdi32.dll")
+	d3dkmtOpenAdapterFromLUID = gdi32.NewProc("D3DKMTOpenAdapterFromLuid")
+	d3dkmtQueryAdapterInfo    = gdi32.NewProc("D3DKMTQueryAdapterInfo")
+	d3dkmtCloseAdapter        = gdi32.NewProc("D3DKMTCloseAdapter")
+
 	pdh                         = windows.NewLazySystemDLL("pdh.dll")
 	pdhOpenQuery                = pdh.NewProc("PdhOpenQueryW")
 	pdhAddEnglishCounter        = pdh.NewProc("PdhAddEnglishCounterW")
@@ -46,10 +51,33 @@ type dxgiAdapterDesc struct {
 	luidLow, luidHigh                             uint32
 }
 
+// pciID maps a DXGI adapter LUID to the PCI address used by the GPU backends.
+func (d *dxgiAdapterDesc) pciID() string {
+	if d3dkmtOpenAdapterFromLUID.Find() != nil || d3dkmtQueryAdapterInfo.Find() != nil || d3dkmtCloseAdapter.Find() != nil {
+		return ""
+	}
+	open := struct{ luidLow, luidHigh, handle uint32 }{luidLow: d.luidLow, luidHigh: d.luidHigh}
+	if ret, _, _ := d3dkmtOpenAdapterFromLUID.Call(uintptr(unsafe.Pointer(&open))); ret != 0 {
+		return ""
+	}
+	defer d3dkmtCloseAdapter.Call(uintptr(unsafe.Pointer(&open.handle)))
+
+	const kmtqaiTypeAdapterAddress = 6
+	var address struct{ bus, device, function uint32 }
+	query := struct {
+		handle, kind uint32
+		data         unsafe.Pointer
+		size         uint32
+	}{open.handle, kmtqaiTypeAdapterAddress, unsafe.Pointer(&address), uint32(unsafe.Sizeof(address))}
+	if ret, _, _ := d3dkmtQueryAdapterInfo.Call(uintptr(unsafe.Pointer(&query))); ret != 0 {
+		return ""
+	}
+	return fmt.Sprintf("0000:%02x:%02x.%x", address.bus, address.device, address.function)
+}
+
 // gpuMemoryUsedWindows returns the dedicated memory all processes use on each
-// GPU, by description. GPUs with the same description share the highest value.
-// The GPU libraries only count their own process on Windows.
-func gpuMemoryUsedWindows() (map[string]uint64, error) {
+// GPU. The GPU libraries only count their own process on Windows.
+func gpuMemoryUsedWindows() ([]adapterMemory, error) {
 	byLUID, err := gpuAdapterMemoryWindows()
 	if err != nil {
 		return nil, err
@@ -63,7 +91,7 @@ func gpuMemoryUsedWindows() (map[string]uint64, error) {
 	}
 	defer factory.call(comRelease)
 
-	used := make(map[string]uint64)
+	var used []adapterMemory
 	for i := uintptr(0); ; i++ {
 		var adapter *comObject
 		if factory.call(dxgiFactoryEnumAdapters, i, uintptr(unsafe.Pointer(&adapter))) != 0 {
@@ -71,9 +99,14 @@ func gpuMemoryUsedWindows() (map[string]uint64, error) {
 		}
 		var desc dxgiAdapterDesc
 		if adapter.call(dxgiAdapterGetDesc, uintptr(unsafe.Pointer(&desc))) == 0 {
-			name := windows.UTF16ToString(desc.description[:])
 			luid := fmt.Sprintf("luid_0x%08x_0x%08x", desc.luidHigh, desc.luidLow)
-			used[name] = max(used[name], byLUID[luid])
+			if bytes, ok := byLUID[luid]; ok {
+				used = append(used, adapterMemory{
+					pciID:       desc.pciID(),
+					description: windows.UTF16ToString(desc.description[:]),
+					used:        bytes,
+				})
+			}
 		}
 		adapter.call(comRelease)
 	}
