@@ -2101,14 +2101,21 @@ func TestAppendBatchArgs(t *testing.T) {
 		name        string
 		opts        api.Options
 		embedding   bool
+		decision    bool
 		numParallel int
 		want        []string
 	}{
 		{
-			name:        "generation sets logical and physical batch",
-			opts:        api.Options{Runner: api.Runner{NumBatch: 1024}},
+			name:        "generation leaves physical batch to llama-server",
+			opts:        api.Options{Runner: api.Runner{NumBatch: 2048}},
 			numParallel: 1,
-			want:        []string{"-b", "1024", "-ub", "1024"},
+			want:        []string{"-b", "2048"},
+		},
+		{
+			name:        "generation keeps a smaller logical batch",
+			opts:        api.Options{Runner: api.Runner{NumBatch: 256}},
+			numParallel: 1,
+			want:        []string{"-b", "256"},
 		},
 		{
 			name:        "generation omits unset batch",
@@ -2123,11 +2130,20 @@ func TestAppendBatchArgs(t *testing.T) {
 			numParallel: 2,
 			want:        []string{"--embedding", "-b", "1024", "-ub", "1024"},
 		},
+		{
+			name:        "decision keeps the whole prompt in one physical batch",
+			opts:        api.Options{Runner: api.Runner{NumCtx: 8192, NumBatch: 8192}},
+			decision:    true,
+			numParallel: 1,
+			want:        []string{"-b", "8192", "-ub", "8192"},
+		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got := appendBatchArgs(nil, tt.opts, tt.embedding, tt.numParallel)
+			got := appendBatchArgs(nil, llamaServerLaunchConfig{
+				opts: tt.opts, embedding: tt.embedding, decision: tt.decision, numParallel: tt.numParallel,
+			})
 			if !slices.Equal(got, tt.want) {
 				t.Fatalf("appendBatchArgs = %v, want %v", got, tt.want)
 			}

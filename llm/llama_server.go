@@ -545,7 +545,7 @@ func startLlamaServer(launch llamaServerLaunchConfig, out io.Writer) (cmd *exec.
 
 	params = appendFlashAttentionArgs(params, launch.gpus)
 
-	params = appendBatchArgs(params, launch.opts, launch.embedding, launch.numParallel)
+	params = appendBatchArgs(params, launch)
 
 	// GPU layer offloading — only pass if user explicitly set it (non-default).
 	// Default behavior: let llama-server auto-detect via -ngl auto.
@@ -732,17 +732,19 @@ func appendLlamaServerLogArgs(params []string) []string {
 	)
 }
 
-func appendBatchArgs(params []string, opts api.Options, embedding bool, numParallel int) []string {
-	if embedding {
+func appendBatchArgs(params []string, launch llamaServerLaunchConfig) []string {
+	batch := launch.opts.NumBatch
+	if launch.embedding {
 		params = append(params, "--embedding")
-		if batchSize := embeddingBatchSize(opts, numParallel); batchSize > 0 {
-			params = append(params, "-b", strconv.Itoa(batchSize), "-ub", strconv.Itoa(batchSize))
-		}
-		return params
+		batch = embeddingBatchSize(launch.opts, launch.numParallel)
 	}
-
-	if opts.NumBatch > 0 {
-		params = append(params, "-b", strconv.Itoa(opts.NumBatch), "-ub", strconv.Itoa(opts.NumBatch))
+	if batch > 0 {
+		params = append(params, "-b", strconv.Itoa(batch))
+		// Let llama-server split generation into physical batches. Embeddings
+		// and decision models can require the whole input in one batch.
+		if launch.embedding || launch.decision {
+			params = append(params, "-ub", strconv.Itoa(batch))
+		}
 	}
 	return params
 }
