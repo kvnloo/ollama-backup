@@ -615,27 +615,33 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 				return false
 			}
 
-			predictedCtx := effectiveLlamaServerContext(req.opts.NumCtx, f, numParallel)
-			predicted := llm.PredictServerVRAM(req.model.ModelPath, f, predictedCtx)
-			fullCtx, fullPredicted := predictedCtx, predicted
-			fitContext = completion && len(gpus) > 0 && req.canFitContext(f)
-			if fitContext {
-				fullCtx = modelTrainContext(f) * numParallel
-				fullPredicted = llm.PredictServerVRAM(req.model.ModelPath, f, fullCtx)
+			// Place for the largest context we might use, then set the minimum
+			// from the GPUs actually selected for this model.
+			var fitLimit int
+			if completion && len(gpus) > 0 && req.canFitContext(f) {
+				fitLimit = modelTrainContext(f) * numParallel
 			}
+			predictedCtx := effectiveLlamaServerContext(req.opts.NumCtx, f, numParallel)
+			placementVRAM := llm.PredictServerVRAM(req.model.ModelPath, f, max(predictedCtx, fitLimit))
+			loadGpus, launchOpts = selectLlamaServerPlacement(systemInfo, gpus, placementVRAM, req.opts)
+			if req.numCtxAuto && len(loadGpus) < len(gpus) {
+				req.opts.NumCtx = minAutoNumCtx(loadGpus)
+				launchOpts.NumCtx = req.opts.NumCtx
+				predictedCtx = effectiveLlamaServerContext(req.opts.NumCtx, f, numParallel)
+			}
+			fitContext = fitLimit > predictedCtx
 
-			loadGpus, launchOpts = selectLlamaServerPlacement(systemInfo, gpus, fullPredicted, req.opts)
 			freeMemory, gpuFreeMemory, systemLimited := availableMemoryForPlacement(systemInfo, loadGpus, launchOpts)
 			flashAttention := llm.LlamaServerFlashAttention(loadGpus)
-			req.applyAutomaticGenerationBatch(completion, fullCtx, flashAttention, loadGpus)
+			req.applyAutomaticGenerationBatch(completion, max(predictedCtx, fitLimit), flashAttention, loadGpus)
 			launchOpts.NumBatch = req.opts.NumBatch
 			var batchMemory uint64
 			launchOpts.NumBatch, batchMemory = llm.LlamaServerBatch(f, launchOpts, completion)
-			predictedForLoad := predicted + batchMemory
 			// Load beside another chat model only at the full context.
 			if fitContext && s.chatModelLoadedLocked() {
-				predictedCtx, predictedForLoad = fullCtx, fullPredicted+batchMemory
+				predictedCtx = fitLimit
 			}
+			predictedForLoad := llm.PredictServerVRAM(req.model.ModelPath, f, predictedCtx) + batchMemory
 
 			// Pre-flight check: estimate whether the model fits in remaining memory.
 			// llama-server auto-detects layers based on available VRAM, so if
@@ -862,8 +868,12 @@ iGPUScan:
 // canFitContext reports whether llama-server may pick the largest context that
 // fits. Out-of-memory retries and models split with num_gpu keep a fixed size.
 func (req *LlmRequest) canFitContext(f *gguf.Model) bool {
-	return req.numCtxAuto && !req.oomRetryAttempted &&
-		!explicitPartialGPUOffload(req.opts, f) && req.opts.NumCtx < modelTrainContext(f)
+	// Without fitting, omitting -c would allocate the full trained context.
+	switch envconfig.Var("LLAMA_ARG_FIT") {
+	case "off", "disabled", "false", "0":
+		return false
+	}
+	return req.numCtxAuto && !req.oomRetryAttempted && !explicitPartialGPUOffload(req.opts, f)
 }
 
 // limitFit applies shared memory and Windows commit limits to layer placement.
@@ -1488,6 +1498,8 @@ func (runner *runnerRef) reloadReason(ctx context.Context, req *LlmRequest) stri
 		return "adapters changed"
 	case !reflect.DeepEqual(loaded.ProjectorPaths, req.model.ProjectorPaths):
 		return "projectors changed"
+	case loaded.IsMLX() && !req.numCtxAuto && (runner.numCtxAuto || optsExisting.NumCtx != optsNew.NumCtx):
+		return "MLX context hint changed"
 	case !loaded.IsMLX() && !reflect.DeepEqual(optsExisting, optsNew):
 		return "runner options changed"
 	}

@@ -234,6 +234,8 @@ func TestSchedFitsAutomaticContext(t *testing.T) {
 		reported   uint64 // set when the backend leaves out other processes
 		overhead   uint64 // reserved per GPU
 		gpus       int
+		spread     bool
+		fitEnv     string
 		explicit   bool
 		retry      bool
 		numGPU     int
@@ -244,9 +246,14 @@ func TestSchedFitsAutomaticContext(t *testing.T) {
 	}{
 		{name: "small gpu", total: 8, free: 8 * format.GigaByte, gpus: 1, numGPU: -1, wantFit: true, wantCtx: 4096},
 		{name: "large gpu", total: 24, free: 24 * format.GigaByte, gpus: 1, numGPU: -1, wantFit: true, wantCtx: 32768},
-		{name: "two gpus", total: 12, free: 12 * format.GigaByte, gpus: 2, numGPU: -1, wantFit: true, wantCtx: 32768},
+		{name: "two gpus spread", total: 12, free: 12 * format.GigaByte, gpus: 2, spread: true, numGPU: -1, wantFit: true, wantCtx: 32768},
+		{name: "two gpus compacted onto one", total: 12, free: 12 * format.GigaByte, gpus: 2, numGPU: -1, wantFit: true, wantCtx: 4096},
+		{name: "fit off", fitEnv: "off", total: 12, free: 12 * format.GigaByte, gpus: 1, numGPU: -1, wantCtx: 4096},
+		{name: "fit disabled keeps large gpu minimum", fitEnv: "disabled", total: 24, free: 24 * format.GigaByte, gpus: 1, numGPU: -1, wantCtx: 32768},
+		{name: "fit false beside chat model", fitEnv: "false", loaded: chat, total: 8, free: format.GigaByte, gpus: 1, numGPU: -1, wantCtx: 4096},
+		{name: "fit zero", fitEnv: "0", total: 8, free: 8 * format.GigaByte, gpus: 1, numGPU: -1, wantCtx: 4096},
 		{name: "reserved memory lowers minimum", total: 24, free: 24 * format.GibiByte, overhead: 4 * format.GibiByte, gpus: 1, numGPU: -1, wantFit: true, wantFree: 20 * format.GibiByte, wantCtx: 4096},
-		{name: "reserved per GPU", total: 12, free: 12 * format.GibiByte, overhead: format.GibiByte, gpus: 2, numGPU: -1, wantFit: true, wantFree: 11 * format.GibiByte, wantCtx: 4096},
+		{name: "reserved per GPU", total: 12, free: 12 * format.GibiByte, overhead: format.GibiByte, gpus: 2, spread: true, numGPU: -1, wantFit: true, wantFree: 11 * format.GibiByte, wantCtx: 4096},
 		{name: "reservation stacks with other apps", total: 24, free: 18 * format.GibiByte, reported: 24 * format.GibiByte, overhead: 4 * format.GibiByte, gpus: 1, numGPU: -1, wantFit: true, wantFree: 14 * format.GibiByte, wantCtx: 4096},
 		{name: "reservation exceeds GPU memory", total: 8, free: 8 * format.GibiByte, overhead: 9 * format.GibiByte, gpus: 1, numGPU: -1, wantCtx: 4096},
 		{name: "cpu only", numGPU: -1, wantCtx: 4096},
@@ -267,6 +274,8 @@ func TestSchedFitsAutomaticContext(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Setenv("OLLAMA_GPU_OVERHEAD", strconv.FormatUint(tt.overhead, 10))
+			t.Setenv("OLLAMA_SCHED_SPREAD", strconv.FormatBool(tt.spread))
+			t.Setenv("LLAMA_ARG_FIT", tt.fitEnv)
 			s := InitScheduler(t.Context())
 			if tt.loaded != nil {
 				s.loaded["loaded"] = withModel(&runnerRef{llama: &mockLlm{}}, tt.loaded)
@@ -1195,6 +1204,28 @@ func TestSchedNeedsReloadShiftSettings(t *testing.T) {
 			require.Equal(t, tt.want, runner.needsReload(ctx, req))
 		})
 	}
+}
+
+func TestSchedNeedsReloadMLXContextHint(t *testing.T) {
+	m := &Model{Config: model.ConfigV2{ModelFormat: "safetensors"}}
+	opts := api.DefaultOptions()
+	opts.NumCtx = 4096
+	runner := withModel(&runnerRef{Options: &opts, llama: &mockLlm{}}, m)
+	req := &LlmRequest{model: m, opts: opts}
+
+	req.opts.NumBatch = 128
+	require.False(t, runner.needsReload(t.Context(), req))
+	req.opts.NumCtx = 16384
+	require.True(t, runner.needsReload(t.Context(), req))
+
+	// An explicit hint changes MLX slot sizing even if it matches Auto.
+	runner.numCtxAuto = true
+	req.opts.NumCtx = opts.NumCtx
+	require.True(t, runner.needsReload(t.Context(), req))
+	req.numCtxAuto = true
+	require.False(t, runner.needsReload(t.Context(), req))
+	runner.numCtxAuto = false
+	require.True(t, runner.needsReload(t.Context(), req))
 }
 
 func TestSchedNeedsReloadForAutomaticContext(t *testing.T) {
@@ -2128,6 +2159,7 @@ func TestSchedLoadCrashTriggersEvictAllAndRetry(t *testing.T) {
 }
 
 func TestSchedLoadOOMReducesAutomaticContextBeforeRetry(t *testing.T) {
+	t.Setenv("LLAMA_ARG_FIT", "on")
 	ctx, done := context.WithTimeout(t.Context(), 500*time.Millisecond)
 	defer done()
 	s := InitScheduler(ctx)
@@ -2230,15 +2262,18 @@ func TestSchedLoadOOMKeepsExplicitContextBeforeRetry(t *testing.T) {
 }
 
 func TestSchedFirstLoadOOMReducesAutomaticContextAndRetries(t *testing.T) {
+	t.Setenv("LLAMA_ARG_FIT", "on")
+	t.Setenv("OLLAMA_GPU_OVERHEAD", "0")
 	ctx, done := context.WithTimeout(t.Context(), time.Second)
 	defer done()
 	s := InitScheduler(ctx)
 	s.waitForRecovery = 10 * time.Millisecond
 	s.getGpuFn = func(ctx context.Context, runners []ml.FilteredRunnerDiscovery) []ml.DeviceInfo {
-		g := ml.DeviceInfo{DeviceID: ml.DeviceID{Library: "Metal"}}
-		g.TotalMemory = 24 * format.GigaByte
-		g.FreeMemory = 20 * format.GigaByte
-		return []ml.DeviceInfo{g}
+		// The unused 24 GiB card must not raise the pinned card's minimum.
+		return []ml.DeviceInfo{
+			{DeviceID: ml.DeviceID{Library: "CUDA", ID: "0"}, TotalMemory: 8 << 30, FreeMemory: 8 << 30},
+			{DeviceID: ml.DeviceID{Library: "CUDA", ID: "1"}, TotalMemory: 24 << 30, FreeMemory: 24 << 30},
+		}
 	}
 	s.getSystemInfoFn = getSystemInfoFn
 
@@ -2252,7 +2287,8 @@ func TestSchedFirstLoadOOMReducesAutomaticContextAndRetries(t *testing.T) {
 		return &mockLlm{modelPath: model, vramSize: 1 * format.GigaByte, contextLength: opts.NumCtx}, nil
 	}
 
-	scenario := newScenarioRequestWithContext(t, ctx, "first-load-crashing-model", 1*format.GigaByte, nil, nil, 131072)
+	scenario := newScenarioRequestWithContext(t, ctx, "first-load-crashing-model", 1*format.GigaByte, nil, nil, 16384)
+	scenario.req.opts.MainGPU = testIntPtr(0)
 	scenario.req.opts.NumCtx = defaultNumCtx
 	scenario.req.numCtxAuto = true
 
