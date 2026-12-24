@@ -664,13 +664,15 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 					"system_limited", systemLimited)
 			}
 
-			if fitContext {
+			if req.numCtxAuto && len(loadGpus) > 0 {
 				var commit uint64
 				if runtime.GOOS == "windows" {
 					// Windows counts GPU memory against RAM plus the page file.
 					commit = systemInfo.FreeSwap
 				}
-				loadGpus, fitContext = limitFit(loadGpus, predictedForLoad, freeMemory, commit, systemLimited)
+				var canFit bool
+				loadGpus, canFit = limitFit(loadGpus, predictedForLoad, freeMemory, commit, systemLimited)
+				fitContext = fitContext && canFit
 			}
 
 			launchOpts = s.applyLlamaServerMmapDefaults(req, launchOpts, systemInfo, loadGpus, f, numParallel)
@@ -717,9 +719,10 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 	slog.Info("system memory", "total", format.HumanBytes2(systemTotalMemory), "free", format.HumanBytes2(systemFreeMemory), "free_swap", format.HumanBytes2(systemSwapFreeMemory))
 
 	for _, gpu := range loadGpus {
-		available := gpu.FreeMemory - envconfig.GpuOverhead() - gpu.MinimumMemory()
-		if gpu.FreeMemory < envconfig.GpuOverhead()+gpu.MinimumMemory() {
-			available = 0
+		available := gpu.FreeMemory - min(gpu.FreeMemory, gpu.MinimumMemory())
+		if req.model.IsMLX() {
+			// llama-server placement already deducted the overhead.
+			available -= min(available, envconfig.GpuOverhead())
 		}
 		slog.Info("gpu memory", "id", gpu.ID, "library", gpu.Library,
 			"available", format.HumanBytes2(available),
@@ -863,11 +866,9 @@ func (req *LlmRequest) canFitContext(f *gguf.Model) bool {
 		!explicitPartialGPUOffload(req.opts, f) && req.opts.NumCtx < modelTrainContext(f)
 }
 
-// limitFit keeps an automatic context out of memory that other apps use but
-// llama-server sees as free: on GPUs that share it with the CPU, and on
-// Windows. It returns false if the minimum context already needs most of
-// what's free, because fitting would then move layers to the CPU. commit is what
-// the system can still allocate, or 0 if that doesn't limit GPU memory.
+// limitFit applies shared memory and Windows commit limits to layer placement.
+// The returned bool says whether there's also room to grow the context.
+// A zero commit means the system has no separate allocation limit.
 func limitFit(gpus []ml.DeviceInfo, predicted, available, commit uint64, systemLimited bool) ([]ml.DeviceInfo, bool) {
 	var free uint64
 	var hidden bool
@@ -892,18 +893,17 @@ func limitFit(gpus []ml.DeviceInfo, predicted, available, commit uint64, systemL
 	if !hidden && !lower {
 		return gpus, true
 	}
-	if predicted > limit {
-		return gpus, false
-	}
 	if lower && available < free {
-		cut := (free - available) / uint64(len(gpus))
+		// Split the budget in proportion to free memory. An equal deduction
+		// can exceed a busy GPU's free space and leave the group over budget.
+		fraction := float64(available) / float64(free)
 		gpus = slices.Clone(gpus)
-		for i := range gpus {
-			gpus[i].BackendFreeMemory = max(gpus[i].BackendFreeMemory, gpus[i].FreeMemory)
-			gpus[i].FreeMemory -= min(cut, gpus[i].FreeMemory)
+		for i, gpu := range gpus {
+			share := uint64(float64(gpu.FreeMemory) * fraction)
+			gpus[i].ReserveMemory(gpu.FreeMemory - share)
 		}
 	}
-	return gpus, true
+	return gpus, predicted <= limit
 }
 
 // chatModelLoadedLocked ignores embedding models: they are small, and
@@ -1003,6 +1003,12 @@ func gpusForPlacement(gpus []ml.DeviceInfo, opts api.Options) []ml.DeviceInfo {
 }
 
 func selectLlamaServerPlacement(systemInfo ml.SystemInfo, gpus []ml.DeviceInfo, predictedVRAM uint64, opts api.Options) ([]ml.DeviceInfo, api.Options) {
+	if overhead := envconfig.GpuOverhead(); overhead > 0 {
+		gpus = slices.Clone(gpus)
+		for i := range gpus {
+			gpus[i].ReserveMemory(overhead)
+		}
+	}
 	launchOpts := opts
 	if len(gpus) <= 1 || opts.NumGPU == 0 {
 		return gpus, launchOpts

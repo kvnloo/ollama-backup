@@ -232,8 +232,10 @@ func TestSchedFitsAutomaticContext(t *testing.T) {
 		free       uint64
 		systemFree uint64 // set for GPUs that share memory with the CPU
 		reported   uint64 // set when the backend leaves out other processes
+		overhead   uint64 // reserved per GPU
 		gpus       int
 		explicit   bool
+		retry      bool
 		numGPU     int
 		wantEvict  bool
 		wantFit    bool
@@ -243,6 +245,10 @@ func TestSchedFitsAutomaticContext(t *testing.T) {
 		{name: "small gpu", total: 8, free: 8 * format.GigaByte, gpus: 1, numGPU: -1, wantFit: true, wantCtx: 4096},
 		{name: "large gpu", total: 24, free: 24 * format.GigaByte, gpus: 1, numGPU: -1, wantFit: true, wantCtx: 32768},
 		{name: "two gpus", total: 12, free: 12 * format.GigaByte, gpus: 2, numGPU: -1, wantFit: true, wantCtx: 32768},
+		{name: "reserved memory lowers minimum", total: 24, free: 24 * format.GibiByte, overhead: 4 * format.GibiByte, gpus: 1, numGPU: -1, wantFit: true, wantFree: 20 * format.GibiByte, wantCtx: 4096},
+		{name: "reserved per GPU", total: 12, free: 12 * format.GibiByte, overhead: format.GibiByte, gpus: 2, numGPU: -1, wantFit: true, wantFree: 11 * format.GibiByte, wantCtx: 4096},
+		{name: "reservation stacks with other apps", total: 24, free: 18 * format.GibiByte, reported: 24 * format.GibiByte, overhead: 4 * format.GibiByte, gpus: 1, numGPU: -1, wantFit: true, wantFree: 14 * format.GibiByte, wantCtx: 4096},
+		{name: "reservation exceeds GPU memory", total: 8, free: 8 * format.GibiByte, overhead: 9 * format.GibiByte, gpus: 1, numGPU: -1, wantCtx: 4096},
 		{name: "cpu only", numGPU: -1, wantCtx: 4096},
 		{name: "explicit num_ctx", total: 24, free: 24 * format.GigaByte, gpus: 1, explicit: true, numGPU: -1, wantCtx: 8192},
 		{name: "all layers with num_gpu", total: 24, free: 24 * format.GigaByte, gpus: 1, numGPU: 99, wantFit: true, wantCtx: 32768},
@@ -251,13 +257,16 @@ func TestSchedFitsAutomaticContext(t *testing.T) {
 		{name: "beside chat model without room for full context", loaded: chat, total: 8, free: 1 * format.GigaByte, gpus: 1, numGPU: -1, wantEvict: true},
 		{name: "beside embedding model", loaded: embedding, total: 8, free: 1 * format.GigaByte, gpus: 1, numGPU: -1, wantFit: true, wantCtx: 4096},
 		{name: "shared memory with free ram", total: 8, free: 8 * format.GigaByte, systemFree: 1 * format.GigaByte, gpus: 1, numGPU: -1, wantFit: true, wantFree: 800 * format.MegaByte, wantCtx: 4096},
-		{name: "shared memory without free ram", total: 8, free: 8 * format.GigaByte, systemFree: 50 * format.MegaByte, gpus: 1, numGPU: -1, wantCtx: 4096},
+		{name: "shared memory leaves headroom after the reservation", total: 122, free: 115 * format.GibiByte, systemFree: 115 * format.GibiByte, overhead: 44 * format.GibiByte, gpus: 1, numGPU: -1, wantFit: true, wantFree: 71 * format.GibiByte * 80 / 100, wantCtx: 32768},
+		{name: "shared memory without free ram", total: 8, free: 8 * format.GigaByte, systemFree: 50 * format.MegaByte, gpus: 1, numGPU: -1, wantFree: 40 * format.MegaByte, wantCtx: 4096},
+		{name: "retry keeps shared memory limit", total: 8, free: 8 * format.GigaByte, systemFree: 1 * format.GigaByte, gpus: 1, numGPU: -1, retry: true, wantFree: 800 * format.MegaByte, wantCtx: 4096},
 		{name: "other apps with room for the minimum", total: 8, free: 2 * format.GigaByte, reported: 8 * format.GigaByte, gpus: 1, numGPU: -1, wantFit: true, wantFree: 2 * format.GigaByte, wantCtx: 4096},
 		{name: "other apps without room for the minimum", total: 8, free: 1 * format.GigaByte, reported: 8 * format.GigaByte, gpus: 1, numGPU: -1, wantCtx: 4096},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv("OLLAMA_GPU_OVERHEAD", strconv.FormatUint(tt.overhead, 10))
 			s := InitScheduler(t.Context())
 			if tt.loaded != nil {
 				s.loaded["loaded"] = withModel(&runnerRef{llama: &mockLlm{}}, tt.loaded)
@@ -278,17 +287,24 @@ func TestSchedFitsAutomaticContext(t *testing.T) {
 			var numCtx int
 			s.newServerFn = func(_ ml.SystemInfo, gpus []ml.DeviceInfo, _ string, _ *gguf.Model, _, _ []string, opts api.Options, _ int, config llm.LlamaServerConfig) (llm.LlamaServer, error) {
 				fit, numCtx = config.FitContext, opts.NumCtx
-				if tt.wantFree > 0 {
-					require.Equal(t, tt.wantFree, gpus[0].FreeMemory)
-					require.Equal(t, uint64(8*format.GigaByte), gpus[0].BackendFreeMemory)
+				if tt.wantFree > 0 || tt.overhead > 0 {
+					require.NotEmpty(t, gpus)
+					for _, gpu := range gpus {
+						require.Equal(t, tt.wantFree, gpu.FreeMemory)
+						require.Equal(t, max(tt.free, tt.reported), gpu.BackendFreeMemory)
+					}
 				}
 				return &mockLlm{}, nil
 			}
 			req := newScenarioRequestWithContext(t, t.Context(), "new", 0, nil, nil, 131072).req // 2 GiB of cache at the full context
 			req.opts.NumCtx, req.opts.NumGPU, req.numCtxAuto = 8192, tt.numGPU, !tt.explicit
+			req.oomRetryAttempted = tt.retry
 
 			require.Equal(t, tt.wantEvict, s.load(req, systemInfo, gpus, tt.loaded != nil))
 			require.Equal(t, tt.wantFit, fit)
+			for _, gpu := range gpus {
+				require.Equal(t, tt.free, gpu.FreeMemory, "discovered memory should be unchanged")
+			}
 			if !tt.wantEvict {
 				require.Equal(t, tt.wantCtx, numCtx)
 			}
@@ -2576,8 +2592,10 @@ func TestLimitFit(t *testing.T) {
 		{name: "nothing to limit", gpus: []ml.DeviceInfo{gpu(30, 0)}, predicted: 40, available: 30, want: []ml.DeviceInfo{gpu(30, 0)}, wantFit: true},
 		{name: "plenty to allocate", gpus: []ml.DeviceInfo{gpu(30, 0)}, predicted: 40, available: 30, commit: 60, want: []ml.DeviceInfo{gpu(30, 0)}, wantFit: true},
 		{name: "little to allocate", gpus: []ml.DeviceInfo{gpu(30, 0)}, predicted: 17, available: 30, commit: 25, want: []ml.DeviceInfo{gpu(20, 30)}, wantFit: true},
-		{name: "minimum doesn't fit", gpus: []ml.DeviceInfo{gpu(30, 0)}, predicted: 21, available: 30, commit: 25, want: []ml.DeviceInfo{gpu(30, 0)}},
-		{name: "two gpus", gpus: []ml.DeviceInfo{gpu(24, 0), gpu(20, 24)}, predicted: 17, available: 44, commit: 50, want: []ml.DeviceInfo{gpu(22, 24), gpu(18, 24)}, wantFit: true},
+		{name: "minimum doesn't fit", gpus: []ml.DeviceInfo{gpu(30, 0)}, predicted: 21, available: 30, commit: 25, want: []ml.DeviceInfo{gpu(20, 30)}},
+		{name: "minimum exceeds free VRAM", gpus: []ml.DeviceInfo{gpu(5, 12)}, predicted: 6, available: 5, want: []ml.DeviceInfo{gpu(5, 12)}},
+		{name: "two gpus", gpus: []ml.DeviceInfo{gpu(24, 0), gpu(16, 24)}, predicted: 17, available: 40, commit: 25, want: []ml.DeviceInfo{gpu(12, 24), gpu(8, 24)}, wantFit: true},
+		{name: "uneven free memory", gpus: []ml.DeviceInfo{gpu(3, 24), gpu(21, 24)}, predicted: 7, available: 24, commit: 10, want: []ml.DeviceInfo{gpu(1, 24), gpu(7, 24)}, wantFit: true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

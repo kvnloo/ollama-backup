@@ -52,8 +52,8 @@ type DeviceInfo struct {
 	// FreeMemory is the amount of memory currently available on the device for loading models
 	FreeMemory uint64 `json:"free_memory,omitempty"`
 
-	// BackendFreeMemory is what the backend reports as free when that's more
-	// than FreeMemory, because it leaves out what other processes use.
+	// BackendFreeMemory records free memory before accounting for other
+	// processes, system limits and per-GPU reservations.
 	BackendFreeMemory uint64 `json:"backend_free_memory,omitempty"`
 
 	// ComputeMajor is the major version of capabilities of the device
@@ -116,6 +116,13 @@ func (d DeviceInfo) MinimumMemory() uint64 {
 		return 512 * format.MebiByte
 	}
 	return 457 * format.MebiByte
+}
+
+// ReserveMemory reduces the space available to the scheduler while retaining
+// the backend's original estimate for llama-server's fit target.
+func (d *DeviceInfo) ReserveMemory(bytes uint64) {
+	d.BackendFreeMemory = max(d.BackendFreeMemory, d.FreeMemory)
+	d.FreeMemory -= min(bytes, d.FreeMemory)
 }
 
 // Sort by Free Space.
