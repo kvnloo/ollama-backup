@@ -227,7 +227,7 @@ func TestSchedAutomaticContextWithTools(t *testing.T) {
 	t.Setenv("OLLAMA_KEEP_ALIVE", "5m")
 	m := newScenarioRequestWithContext(t, t.Context(), "chat", 0, nil, nil, 131072).req.model
 	m.Config.Capabilities = []string{"completion", "tools"}
-	s := &Server{sched: InitScheduler(t.Context())}
+	s := &Server{sched: InitScheduler(t.Context()), defaultNumCtx: 32768}
 	s.sched.getGpuFn = getGpuFn
 	s.sched.getSystemInfoFn = getSystemInfoFn
 	var launches []int
@@ -343,7 +343,7 @@ func TestSchedFitsAutomaticContext(t *testing.T) {
 				return &mockLlm{}, nil
 			}
 			req := newScenarioRequestWithContext(t, t.Context(), "new", 0, nil, nil, 131072).req // 2 GiB of cache at the full context
-			requestedCtx := cmp.Or(tt.fixedCtx, defaultNumCtx)
+			requestedCtx := cmp.Or(tt.fixedCtx, 4096)
 			req.opts.NumCtx, req.opts.NumGPU, req.numCtxAuto = requestedCtx, tt.numGPU, tt.fixedCtx == 0
 			req.oomRetryAttempted = tt.retry
 
@@ -1244,41 +1244,27 @@ func TestSchedNeedsReloadShiftSettings(t *testing.T) {
 	}
 }
 
-func TestSchedNeedsReloadMLXContextHint(t *testing.T) {
-	m := &Model{Config: model.ConfigV2{ModelFormat: "safetensors"}}
-	opts := api.DefaultOptions()
-	opts.NumCtx = 4096
-	runner := withModel(&runnerRef{Options: &opts, llama: &mockLlm{}}, m)
-	req := &LlmRequest{model: m, opts: opts}
-
-	req.opts.NumBatch = 128
-	require.False(t, runner.needsReload(t.Context(), req))
-	req.opts.NumCtx = 16384
-	require.True(t, runner.needsReload(t.Context(), req))
-
-	// An explicit hint changes MLX slot sizing even if it matches Auto.
-	runner.numCtxAuto = true
-	req.opts.NumCtx = opts.NumCtx
-	require.True(t, runner.needsReload(t.Context(), req))
-	req.numCtxAuto = true
-	require.False(t, runner.needsReload(t.Context(), req))
-	runner.numCtxAuto = false
-	require.True(t, runner.needsReload(t.Context(), req))
+func TestSchedAutomaticContextKeepsMLXHint(t *testing.T) {
+	t.Setenv("OLLAMA_CONTEXT_LENGTH", "")
+	m := &Model{Config: model.ConfigV2{ModelFormat: "safetensors", Capabilities: []string{"completion", "tools"}}}
+	s := newServerWithMockRunner(t, &mockRunner{contextLength: 1 << 20})
+	s.defaultNumCtx = 32768
+	for _, caps := range [][]model.Capability{{model.CapabilityCompletion}, {model.CapabilityCompletion, model.CapabilityTools}} {
+		_, _, opts, err := s.scheduleRunnerForModel(t.Context(), m, caps, nil, nil, nil)
+		require.NoError(t, err)
+		require.Equal(t, 32768, opts.NumCtx)
+	}
 }
 
 func TestSchedNeedsReloadForAutomaticContext(t *testing.T) {
-	t.Setenv("OLLAMA_CONTEXT_LENGTH", "")
 	m := &Model{ModelPath: "model.gguf"}
-	s := &Server{}
-	explicit, err := s.modelOptions(m, map[string]any{"num_ctx": float64(4096)})
-	require.NoError(t, err)
-	auto, err := s.modelOptions(m, nil)
-	require.NoError(t, err)
+	explicit := api.DefaultOptions()
+	explicit.NumCtx = 4096
 
 	runner := withModel(&runnerRef{
 		Options: &explicit, llama: &mockLlm{}, contextShift: true, trainContext: 131072,
 	}, m)
-	req := &LlmRequest{model: m, opts: auto, numCtxAuto: true}
+	req := &LlmRequest{model: m, opts: explicit, numCtxAuto: true}
 	// The minimum for Auto matches the previous explicit 4k request.
 	require.True(t, runner.needsReload(t.Context(), req))
 	runner.numCtxAuto = true
@@ -2197,7 +2183,7 @@ func TestSchedLoadOOMReducesAutomaticContextBeforeRetry(t *testing.T) {
 	}
 
 	scenario := newScenarioRequestWithContext(t, ctx, "crashing-model", 1*format.GigaByte, nil, nil, 131072)
-	scenario.req.opts.NumCtx = defaultNumCtx
+	scenario.req.opts.NumCtx = 4096
 	scenario.req.numCtxAuto = true
 	scenario.req.numBatchAuto = true
 	systemInfo := getSystemInfoFn()

@@ -13,7 +13,7 @@ func TestParallelContextUsesExplicitNumCtx(t *testing.T) {
 		auto bool
 		want int
 	}{
-		{"automatic", true, 256 << 10},
+		{"VRAM tier", true, 256 << 10},
 		{"explicit", false, 4096},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -21,33 +21,8 @@ func TestParallelContextUsesExplicitNumCtx(t *testing.T) {
 			if got := parallelContextLength(trained, c.parallelContextHint()); got != tc.want {
 				t.Errorf("projected context = %d, want %d", got, tc.want)
 			}
-		})
-	}
-}
-
-func TestReportedContextLength(t *testing.T) {
-	const kib, gib = 1 << 10, 1 << 30
-	for _, tc := range []struct {
-		name             string
-		explicit         bool
-		budget           int64
-		trained          int
-		fullContextBytes int64
-		want             int
-	}{
-		{"explicit", true, 64 * gib, 256 * kib, 16 * gib, 16 * kib},
-		{"everything fits", false, 64 * gib, 256 * kib, 16 * gib, 256 * kib},
-		{"half fits", false, 8 * gib, 256 * kib, 16 * gib, 128 * kib},
-		{"beyond the projected length", false, 32 * gib, 1024 * kib, 16 * gib, 512 * kib},
-		{"minimum", false, -gib, 256 * kib, 16 * gib, 16 * kib},
-		{"short model", false, -gib, 8 * kib, gib, 8 * kib},
-		{"unknown cache size", false, gib, 256 * kib, 0, 256 * kib},
-		{"unknown model length", false, gib, 0, 0, 16 * kib},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			c := Client{softContextLength: 16 * kib, numCtxAuto: !tc.explicit, cacheBudget: tc.budget}
-			if got := c.reportedContextLength(tc.trained, tc.fullContextBytes, 1); got != tc.want {
-				t.Fatalf("got %d, want %d", got, tc.want)
+			if got := c.reportedContextLength(trained); got != 4096 {
+				t.Errorf("reported context = %d, want 4096", got)
 			}
 		})
 	}

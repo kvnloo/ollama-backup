@@ -43,7 +43,7 @@ type LlmRequest struct {
 	oomRetryAttempted bool
 
 	// numCtxAuto is true when no request, model or environment setting chose
-	// NumCtx. It is then a minimum: runners report the context that fits.
+	// NumCtx. For llama-server it is then the minimum context to fit.
 	numCtxAuto bool
 
 	// numBatchAuto is true when NumBatch came from Ollama's default options
@@ -1439,17 +1439,12 @@ func (runner *runnerRef) reloadReason(ctx context.Context, req *LlmRequest) stri
 	optsExisting := runner.Options.Runner
 	optsNew := req.opts.Runner
 	optsNew.NumCtx = effectiveContext(optsNew.NumCtx, runner.trainContext)
-	if req.numCtxAuto {
+	if req.numCtxAuto && req.model.isGGUF() {
 		if !runner.numCtxAuto {
 			return "automatic context requested for a fixed-context runner"
 		}
 		if optsNew.NumCtx > optsExisting.NumCtx {
-			// MLX grows its cache on demand. llama.cpp needs a new runner.
-			mlx, ok := runner.llama.(*mlxrunner.Client)
-			if !ok {
-				return "loaded context is below the requested minimum"
-			}
-			mlx.RaiseContextMinimum(optsNew.NumCtx)
+			return "loaded context is below the requested minimum"
 		}
 		optsNew.NumCtx = optsExisting.NumCtx
 	}
@@ -1478,8 +1473,6 @@ func (runner *runnerRef) reloadReason(ctx context.Context, req *LlmRequest) stri
 		return "adapters changed"
 	case !reflect.DeepEqual(loaded.ProjectorPaths, req.model.ProjectorPaths):
 		return "projectors changed"
-	case loaded.IsMLX() && !req.numCtxAuto && (runner.numCtxAuto || optsExisting.NumCtx != optsNew.NumCtx):
-		return "MLX context hint changed"
 	case !loaded.IsMLX() && !reflect.DeepEqual(optsExisting, optsNew):
 		return "runner options changed"
 	}

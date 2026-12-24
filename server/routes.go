@@ -111,6 +111,7 @@ var mode string = gin.DebugMode
 type Server struct {
 	addr          net.Addr
 	sched         *Scheduler
+	defaultNumCtx int
 	requestLogger *inferenceRequestLogger
 	modelCaches   *modelCaches
 }
@@ -132,11 +133,6 @@ func init() {
 
 var errRequired = errors.New("is required")
 
-const (
-	defaultNumCtx = 4096
-	toolNumCtx    = 16384
-)
-
 func (s *Server) modelOptions(model *Model, requestOpts map[string]any) (api.Options, error) {
 	return s.modelOptionsWithEmbeddingBatchDefault(model, requestOpts, shouldApplyEmbeddingBatchDefault(model, requestOpts))
 }
@@ -144,7 +140,7 @@ func (s *Server) modelOptions(model *Model, requestOpts map[string]any) (api.Opt
 func (s *Server) modelOptionsWithEmbeddingBatchDefault(model *Model, requestOpts map[string]any, applyEmbeddingBatchDefault bool) (api.Options, error) {
 	opts := api.DefaultOptions()
 	if opts.NumCtx == 0 {
-		opts.NumCtx = defaultNumCtx
+		opts.NumCtx = s.defaultNumCtx
 	}
 
 	// api.Options stores defaulted values, so lower layers cannot distinguish
@@ -287,9 +283,13 @@ func (s *Server) scheduleRunnerForModel(ctx context.Context, m *Model, caps []mo
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	if numCtxAuto && slices.Contains(caps, model.CapabilityTools) {
-		// Leave room for the request's tool definitions and results.
-		opts.NumCtx = toolNumCtx
+	autoLlamaContext := numCtxAuto && m.isGGUF()
+	if autoLlamaContext {
+		// llama-server takes a minimum and reports the fitted size after load.
+		opts.NumCtx = 4096
+		if slices.Contains(caps, model.CapabilityTools) {
+			opts.NumCtx = 16384
+		}
 	}
 
 	runnerCh, errCh := s.sched.getRunner(ctx, m, opts, keepAlive, numCtxAuto, numBatchAuto, shift)
@@ -300,8 +300,10 @@ func (s *Server) scheduleRunnerForModel(ctx context.Context, m *Model, caps []mo
 		return nil, nil, nil, err
 	}
 
-	if numCtx := runner.llama.ContextLength(); numCtxAuto && numCtx > 0 {
-		opts.NumCtx = numCtx
+	if autoLlamaContext {
+		if numCtx := runner.llama.ContextLength(); numCtx > 0 {
+			opts.NumCtx = numCtx
+		}
 	}
 
 	return runner.llama, m, &opts, nil
@@ -2642,6 +2644,22 @@ func Serve(ln net.Listener) error {
 	// This will log warnings to the log in case we have problems with detected GPUs
 	gpus := discover.GPUDevices(ctx, nil)
 	discover.LogDetails(gpus)
+
+	var totalVRAM uint64
+	for _, gpu := range gpus {
+		totalVRAM += gpu.TotalMemory - envconfig.GpuOverhead()
+	}
+
+	// MLX uses the VRAM tier as a soft context hint.
+	// Use slightly lower thresholds (47/23 GiB vs. 48/24 GiB) to account for small differences in the exact value
+	switch {
+	case totalVRAM >= 47*format.GibiByte:
+		s.defaultNumCtx = 262144
+	case totalVRAM >= 23*format.GibiByte:
+		s.defaultNumCtx = 32768
+	default:
+		s.defaultNumCtx = 4096
+	}
 
 	err = srvr.Serve(ln)
 	// If server is closed from the signal handler, wait for the ctx to be done

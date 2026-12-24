@@ -28,41 +28,6 @@ import (
 	"github.com/ollama/ollama/types/model"
 )
 
-func TestClientPingUsesRunnerParallelism(t *testing.T) {
-	t.Setenv("OLLAMA_NUM_PARALLEL", "0")
-	// Metal selected two slots. Each needs 16 GiB at the 256k projection.
-	runner := Runner{contextLength: 1 << 20, fullContextBytes: 16 << 30, parallel: 2}
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if err := json.NewEncoder(w).Encode(runner.status(0)); err != nil {
-			t.Error(err)
-		}
-	}))
-	defer srv.Close()
-	client := &Client{
-		port:       srv.Listener.Addr().(*net.TCPAddr).Port,
-		client:     srv.Client(),
-		numCtxAuto: true,
-	}
-	for _, tc := range []struct {
-		budget        int64
-		minimum, want int
-	}{
-		{32 << 30, 4096, 256 << 10},
-		{0, 4096, 4096},
-		{0, 16384, 16384},
-		{0, 4096, 16384}, // keep the larger window after using tools
-	} {
-		client.cacheBudget = tc.budget
-		client.RaiseContextMinimum(tc.minimum)
-		if err := client.Ping(t.Context()); err != nil {
-			t.Fatal(err)
-		}
-		if got := client.ContextLength(); got != tc.want {
-			t.Fatalf("minimum %d: context = %d, want %d", tc.minimum, got, tc.want)
-		}
-	}
-}
-
 func TestClientCompletionContextError(t *testing.T) {
 	runner := Runner{Model: textOnlyModel{}, Tokenizer: newTestTokenizer(t, nil), contextLength: 4}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

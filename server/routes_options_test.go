@@ -11,27 +11,31 @@ func TestModelOptionsNumCtxPriority(t *testing.T) {
 	tests := []struct {
 		name           string
 		envContextLen  string // empty means not set (uses 0 sentinel)
+		defaultNumCtx  int    // VRAM-based default
 		modelNumCtx    int    // 0 means not set in model
 		requestNumCtx  int    // 0 means not set in request
 		expectedNumCtx int
 	}{
 		{
-			name:           "default when nothing else set",
+			name:           "vram default when nothing else set",
 			envContextLen:  "",
+			defaultNumCtx:  32768,
 			modelNumCtx:    0,
 			requestNumCtx:  0,
-			expectedNumCtx: defaultNumCtx,
+			expectedNumCtx: 32768,
 		},
 		{
-			name:           "env var overrides default",
+			name:           "env var overrides vram default",
 			envContextLen:  "8192",
+			defaultNumCtx:  32768,
 			modelNumCtx:    0,
 			requestNumCtx:  0,
 			expectedNumCtx: 8192,
 		},
 		{
-			name:           "model overrides default",
+			name:           "model overrides vram default",
 			envContextLen:  "",
+			defaultNumCtx:  32768,
 			modelNumCtx:    16384,
 			requestNumCtx:  0,
 			expectedNumCtx: 16384,
@@ -39,6 +43,7 @@ func TestModelOptionsNumCtxPriority(t *testing.T) {
 		{
 			name:           "model overrides env var",
 			envContextLen:  "8192",
+			defaultNumCtx:  32768,
 			modelNumCtx:    16384,
 			requestNumCtx:  0,
 			expectedNumCtx: 16384,
@@ -46,13 +51,15 @@ func TestModelOptionsNumCtxPriority(t *testing.T) {
 		{
 			name:           "request overrides everything",
 			envContextLen:  "8192",
+			defaultNumCtx:  32768,
 			modelNumCtx:    16384,
 			requestNumCtx:  4096,
 			expectedNumCtx: 4096,
 		},
 		{
-			name:           "request overrides default",
+			name:           "request overrides vram default",
 			envContextLen:  "",
+			defaultNumCtx:  32768,
 			modelNumCtx:    0,
 			requestNumCtx:  4096,
 			expectedNumCtx: 4096,
@@ -60,9 +67,26 @@ func TestModelOptionsNumCtxPriority(t *testing.T) {
 		{
 			name:           "request overrides model",
 			envContextLen:  "",
+			defaultNumCtx:  32768,
 			modelNumCtx:    16384,
 			requestNumCtx:  4096,
 			expectedNumCtx: 4096,
+		},
+		{
+			name:           "low vram tier default",
+			envContextLen:  "",
+			defaultNumCtx:  4096,
+			modelNumCtx:    0,
+			requestNumCtx:  0,
+			expectedNumCtx: 4096,
+		},
+		{
+			name:           "high vram tier default",
+			envContextLen:  "",
+			defaultNumCtx:  262144,
+			modelNumCtx:    0,
+			requestNumCtx:  0,
+			expectedNumCtx: 262144,
 		},
 	}
 
@@ -71,6 +95,11 @@ func TestModelOptionsNumCtxPriority(t *testing.T) {
 			// Set or clear environment variable
 			if tt.envContextLen != "" {
 				t.Setenv("OLLAMA_CONTEXT_LENGTH", tt.envContextLen)
+			}
+
+			// Create server with VRAM-based default
+			s := &Server{
+				defaultNumCtx: tt.defaultNumCtx,
 			}
 
 			// Create model options (use float64 as FromMap expects JSON-style numbers)
@@ -88,7 +117,7 @@ func TestModelOptionsNumCtxPriority(t *testing.T) {
 				requestOpts = map[string]any{"num_ctx": float64(tt.requestNumCtx)}
 			}
 
-			opts, err := (&Server{}).modelOptions(model, requestOpts)
+			opts, err := s.modelOptions(model, requestOpts)
 			if err != nil {
 				t.Fatalf("modelOptions failed: %v", err)
 			}
@@ -149,6 +178,7 @@ func TestModelOptionsGenerationDefaultsPriority(t *testing.T) {
 func TestModelOptionsEmbeddingNumBatchDefault(t *testing.T) {
 	tests := []struct {
 		name             string
+		defaultNumCtx    int
 		capabilities     []string
 		modelOpts        map[string]any
 		requestOpts      map[string]any
@@ -156,29 +186,34 @@ func TestModelOptionsEmbeddingNumBatchDefault(t *testing.T) {
 	}{
 		{
 			name:             "embedding model defaults to embedding batch size",
+			defaultNumCtx:    40960,
 			capabilities:     []string{string(model.CapabilityEmbedding)},
 			expectedNumBatch: llm.DefaultEmbeddingNumBatch,
 		},
 		{
 			name:             "embedding default is capped at launch, not by num_ctx",
+			defaultNumCtx:    40960,
 			capabilities:     []string{string(model.CapabilityEmbedding)},
 			requestOpts:      map[string]any{"num_ctx": float64(30)},
 			expectedNumBatch: llm.DefaultEmbeddingNumBatch,
 		},
 		{
 			name:             "model num_batch overrides embedding default",
+			defaultNumCtx:    40960,
 			capabilities:     []string{string(model.CapabilityEmbedding)},
 			modelOpts:        map[string]any{"num_batch": float64(1024)},
 			expectedNumBatch: 1024,
 		},
 		{
 			name:             "request num_batch overrides embedding default",
+			defaultNumCtx:    40960,
 			capabilities:     []string{string(model.CapabilityEmbedding)},
 			requestOpts:      map[string]any{"num_batch": float64(4096)},
 			expectedNumBatch: 4096,
 		},
 		{
 			name:             "non embedding model keeps general default",
+			defaultNumCtx:    40960,
 			capabilities:     []string{string(model.CapabilityCompletion)},
 			expectedNumBatch: 512,
 		},
@@ -186,12 +221,13 @@ func TestModelOptionsEmbeddingNumBatchDefault(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			s := &Server{defaultNumCtx: tt.defaultNumCtx}
 			m := &Model{
 				Options: tt.modelOpts,
 			}
 			m.Config.Capabilities = tt.capabilities
 
-			opts, err := (&Server{}).modelOptions(m, tt.requestOpts)
+			opts, err := s.modelOptions(m, tt.requestOpts)
 			if err != nil {
 				t.Fatalf("modelOptions failed: %v", err)
 			}

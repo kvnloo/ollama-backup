@@ -60,21 +60,6 @@ func Execute(args []string) error {
 	return finishProcess()
 }
 
-func (r *Runner) status(memory uint64) statusResponse {
-	resp := statusResponse{
-		Status:           0,
-		Progress:         100,
-		ContextLength:    r.contextLength,
-		Parallel:         r.parallel,
-		Memory:           memory,
-		FullContextBytes: r.fullContextBytes,
-	}
-	if em, ok := r.Model.(interface{ EmbeddingDimensions() []int }); ok {
-		resp.EmbeddingDimensions = em.EmbeddingDimensions()
-	}
-	return resp
-}
-
 func run(runnerCtx context.Context, modelName string, port, contextHint int) error {
 	worker, err := mlxthread.Start("mlxrunner", func() error {
 		if err := mlx.CheckInit(); err != nil {
@@ -145,7 +130,15 @@ func run(runnerCtx context.Context, modelName string, port, contextHint int) err
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /v1/score", runner.scoreHandler)
 	mux.HandleFunc("GET /v1/status", func(w http.ResponseWriter, r *http.Request) {
-		resp := runner.status(memoryCache.Memory())
+		resp := statusResponse{
+			Status:        0,
+			Progress:      100,
+			ContextLength: runner.contextLength,
+			Memory:        memoryCache.Memory(),
+		}
+		if em, ok := runner.Model.(interface{ EmbeddingDimensions() []int }); ok {
+			resp.EmbeddingDimensions = em.EmbeddingDimensions()
+		}
 		if err := json.NewEncoder(w).Encode(resp); err != nil {
 			slog.Error("Failed to encode response", "error", err)
 			http.Error(w, "Internal Server Error", http.StatusInternalServerError)
