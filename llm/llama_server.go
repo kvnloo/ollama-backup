@@ -83,6 +83,7 @@ const (
 
 const (
 	llamaArgFitTargetEnv = "LLAMA_ARG_FIT_TARGET"
+	defaultFitTargetMiB  = 1024 // llama-server's default, which any value we send replaces
 	bytesPerMiB          = 1 << 20
 
 	// mmprojOffloadHeadroom leaves 1 GiB for backend buffers beyond projector weights.
@@ -512,8 +513,8 @@ func startLlamaServer(launch llamaServerLaunchConfig, out io.Writer) (cmd *exec.
 		"--host", "127.0.0.1",
 		"--no-webui",
 		"--offline",
-		"-c", strconv.Itoa(launch.opts.NumCtx * launch.numParallel),
 	}
+	params = appendContextArgs(params, launch.opts, launch.config.FitContext, launch.numParallel)
 	// The questions of a decision request share their prompt only while they
 	// run in parallel slots. Their prompts rarely repeat across requests, and
 	// at trace verbosity llama-server logs its whole prompt cache after each one.
@@ -878,6 +879,13 @@ func shouldDisableMMProjOffload(opts api.Options, gpus []ml.DeviceInfo, modelLay
 func (launch llamaServerLaunchConfig) extraEnvsForStart() map[string]string {
 	pad, ok := launch.mmprojFitTargetMiB()
 	if !ok {
+		pad = defaultFitTargetMiB
+	}
+	if launch.config.FitContext {
+		pad += launch.metalUnavailableMiB()
+	}
+	pad -= launch.smallDraftMiB()
+	if pad == defaultFitTargetMiB {
 		return launch.extraEnvs
 	}
 
@@ -902,6 +910,35 @@ func (launch llamaServerLaunchConfig) extraEnvsForStart() map[string]string {
 	envs := cloneStringMap(launch.extraEnvs)
 	envs[llamaArgFitTargetEnv] = strconv.FormatUint(pad, 10)
 	return envs
+}
+
+// metalUnavailableMiB returns the memory other models and apps use. Metal only
+// reports a process's own memory, so llama-server can't see it.
+func (launch llamaServerLaunchConfig) metalUnavailableMiB() uint64 {
+	for _, gpu := range launch.gpus {
+		if gpu.Library == "Metal" && gpu.TotalMemory > gpu.FreeMemory {
+			return (gpu.TotalMemory - gpu.FreeMemory) / bytesPerMiB
+		}
+	}
+	return 0
+}
+
+// smallDraftMiB returns the size of a separate draft model that fits in the
+// default target. llama-server counts draft models like the main model, so a
+// small one would otherwise move the main model's layers to the CPU.
+func (launch llamaServerLaunchConfig) smallDraftMiB() uint64 {
+	if launch.opts.DraftNumPredict <= 0 || len(launch.config.DraftModelShardPaths) > 0 {
+		return 0
+	}
+	info, err := os.Stat(launch.config.DraftModelPath)
+	if err != nil {
+		return 0
+	}
+	size := uint64(info.Size()) / bytesPerMiB
+	if size > defaultFitTargetMiB/2 {
+		return 0
+	}
+	return size
 }
 
 func (launch llamaServerLaunchConfig) mmprojFitTargetMiB() (uint64, bool) {
@@ -955,6 +992,15 @@ func appendJinjaArgs(params []string, config LlamaServerConfig) []string {
 	}
 
 	return params
+}
+
+// appendContextArgs leaves -c out when the context is fitted: llama-server then
+// starts from the trained length and shrinks it to fit, down to --fit-ctx.
+func appendContextArgs(params []string, opts api.Options, fit bool, numParallel int) []string {
+	if fit {
+		return append(params, "--fit-ctx", strconv.Itoa(opts.NumCtx))
+	}
+	return append(params, "-c", strconv.Itoa(opts.NumCtx*numParallel))
 }
 
 func appendContextShiftArgs(params []string, opts api.Options, enabled bool) []string {
@@ -1252,6 +1298,15 @@ func (s *llamaServerRunner) Load(ctx context.Context, systemInfo ml.SystemInfo, 
 		slog.Debug("split GGUF alias cleanup deferred until runner shutdown", "error", err)
 	}
 
+	if s.launch.config.FitContext {
+		if numCtx, err := s.loadedContextLength(ctx); err != nil {
+			slog.Warn("could not read the fitted context length, using the minimum", "num_ctx", s.options.NumCtx, "error", err)
+		} else {
+			slog.Info("fitted context to available memory", "num_ctx", numCtx, "min_num_ctx", s.options.NumCtx)
+			s.options.NumCtx = numCtx
+		}
+	}
+
 	// Verify that buffer size parsing captured GPU allocations.
 	// If parsing failed (e.g., llama-server log format changed), warn so the
 	// issue is visible in logs when users report problems.
@@ -1273,6 +1328,32 @@ func (s *llamaServerRunner) Load(ctx context.Context, systemInfo ml.SystemInfo, 
 	}
 
 	return deviceIDs, nil
+}
+
+// loadedContextLength returns the context each request gets.
+func (s *llamaServerRunner) loadedContextLength(ctx context.Context) (int, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, fmt.Sprintf("http://127.0.0.1:%d/props", s.port), nil)
+	if err != nil {
+		return 0, err
+	}
+	resp, err := s.httpClient().Do(req)
+	if err != nil {
+		return 0, err
+	}
+	defer resp.Body.Close()
+
+	var props struct {
+		Settings struct {
+			NumCtx int `json:"n_ctx"`
+		} `json:"default_generation_settings"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&props); err != nil {
+		return 0, err
+	}
+	if props.Settings.NumCtx <= 0 {
+		return 0, fmt.Errorf("no context length in /props (status %d)", resp.StatusCode)
+	}
+	return props.Settings.NumCtx, nil
 }
 
 func (s *llamaServerRunner) retryWithMMProjCPUOffload(loadErr error) (bool, error) {

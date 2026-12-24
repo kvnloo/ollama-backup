@@ -111,7 +111,6 @@ var mode string = gin.DebugMode
 type Server struct {
 	addr          net.Addr
 	sched         *Scheduler
-	defaultNumCtx int
 	requestLogger *inferenceRequestLogger
 	modelCaches   *modelCaches
 }
@@ -140,7 +139,7 @@ func (s *Server) modelOptions(model *Model, requestOpts map[string]any) (api.Opt
 func (s *Server) modelOptionsWithEmbeddingBatchDefault(model *Model, requestOpts map[string]any, applyEmbeddingBatchDefault bool) (api.Options, error) {
 	opts := api.DefaultOptions()
 	if opts.NumCtx == 0 {
-		opts.NumCtx = s.defaultNumCtx
+		opts.NumCtx = defaultNumCtx
 	}
 
 	// api.Options stores defaulted values, so lower layers cannot distinguish
@@ -290,6 +289,10 @@ func (s *Server) scheduleRunnerForModel(ctx context.Context, m *Model, caps []mo
 	case runner = <-runnerCh:
 	case err = <-errCh:
 		return nil, nil, nil, err
+	}
+
+	if numCtx := runner.llama.ContextLength(); numCtxAuto && numCtx > 0 {
+		opts.NumCtx = numCtx
 	}
 
 	return runner.llama, m, &opts, nil
@@ -2630,23 +2633,6 @@ func Serve(ln net.Listener) error {
 	// This will log warnings to the log in case we have problems with detected GPUs
 	gpus := discover.GPUDevices(ctx, nil)
 	discover.LogDetails(gpus)
-
-	var totalVRAM uint64
-	for _, gpu := range gpus {
-		totalVRAM += gpu.TotalMemory - envconfig.GpuOverhead()
-	}
-
-	// Set default context based on VRAM tier
-	// Use slightly lower thresholds (47/23 GiB vs. 48/24 GiB) to account for small differences in the exact value
-	switch {
-	case totalVRAM >= 47*format.GibiByte:
-		s.defaultNumCtx = 262144
-	case totalVRAM >= 23*format.GibiByte:
-		s.defaultNumCtx = 32768
-	default:
-		s.defaultNumCtx = 4096
-	}
-	slog.Info("vram-based default context", "total_vram", format.HumanBytes2(totalVRAM), "default_num_ctx", s.defaultNumCtx)
 
 	err = srvr.Serve(ln)
 	// If server is closed from the signal handler, wait for the ctx to be done

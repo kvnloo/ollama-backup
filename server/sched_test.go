@@ -6,6 +6,7 @@ import (
 	"errors"
 	"log/slog"
 	"os"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -217,6 +218,74 @@ func TestSchedLoadStoresEffectiveExplicitContextLength(t *testing.T) {
 		require.NoError(t, err)
 	case runner := <-scenario.req.successCh:
 		require.Equal(t, 131072, runner.Options.NumCtx)
+	}
+}
+
+func TestSchedFitsAutomaticContext(t *testing.T) {
+	chat := &Model{Config: model.ConfigV2{Capabilities: []string{"completion"}}}
+	embedding := &Model{Config: model.ConfigV2{Capabilities: []string{"embedding"}}}
+
+	tests := []struct {
+		name       string
+		loaded     *Model
+		total      uint64 // GiB per GPU
+		free       uint64
+		systemFree uint64 // set for GPUs that share memory with the CPU
+		gpus       int
+		explicit   bool
+		numGPU     int
+		wantEvict  bool
+		wantFit    bool
+		wantCtx    int // the minimum when wantFit is set
+	}{
+		{name: "small gpu", total: 8, free: 8 * format.GigaByte, gpus: 1, numGPU: -1, wantFit: true, wantCtx: 4096},
+		{name: "large gpu", total: 24, free: 24 * format.GigaByte, gpus: 1, numGPU: -1, wantFit: true, wantCtx: 32768},
+		{name: "two gpus", total: 12, free: 12 * format.GigaByte, gpus: 2, numGPU: -1, wantFit: true, wantCtx: 32768},
+		{name: "cpu only", numGPU: -1, wantCtx: 4096},
+		{name: "explicit num_ctx", total: 24, free: 24 * format.GigaByte, gpus: 1, explicit: true, numGPU: -1, wantCtx: 8192},
+		{name: "all layers with num_gpu", total: 24, free: 24 * format.GigaByte, gpus: 1, numGPU: 99, wantFit: true, wantCtx: 32768},
+		{name: "some layers with num_gpu", total: 24, free: 24 * format.GigaByte, gpus: 1, numGPU: 1, wantCtx: 32768},
+		{name: "beside chat model with room for full context", loaded: chat, total: 8, free: 4 * format.GigaByte, gpus: 1, numGPU: -1, wantFit: true, wantCtx: 4096},
+		{name: "beside chat model without room for full context", loaded: chat, total: 8, free: 1 * format.GigaByte, gpus: 1, numGPU: -1, wantEvict: true},
+		{name: "beside embedding model", loaded: embedding, total: 8, free: 1 * format.GigaByte, gpus: 1, numGPU: -1, wantFit: true, wantCtx: 4096},
+		{name: "shared memory with free ram", total: 8, free: 8 * format.GigaByte, systemFree: 1 * format.GigaByte, gpus: 1, numGPU: -1, wantFit: true, wantCtx: 4096},
+		{name: "shared memory without free ram", total: 8, free: 8 * format.GigaByte, systemFree: 50 * format.MegaByte, gpus: 1, numGPU: -1, wantCtx: 4096},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			s := InitScheduler(t.Context())
+			if tt.loaded != nil {
+				s.loaded["loaded"] = withModel(&runnerRef{llama: &mockLlm{}}, tt.loaded)
+			}
+			var gpus []ml.DeviceInfo
+			for i := range tt.gpus {
+				gpus = append(gpus, ml.DeviceInfo{
+					DeviceID:    ml.DeviceID{Library: "CUDA", ID: strconv.Itoa(i)},
+					TotalMemory: tt.total * format.GibiByte,
+					FreeMemory:  tt.free,
+					Integrated:  tt.systemFree > 0,
+				})
+			}
+			systemInfo := ml.SystemInfo{FreeMemory: tt.systemFree}
+			var fit bool
+			var numCtx int
+			s.newServerFn = func(_ ml.SystemInfo, gpus []ml.DeviceInfo, _ string, _ *gguf.Model, _, _ []string, opts api.Options, _ int, config llm.LlamaServerConfig) (llm.LlamaServer, error) {
+				fit, numCtx = config.FitContext, opts.NumCtx
+				if config.FitContext && tt.systemFree > 0 {
+					require.Equal(t, tt.systemFree, gpus[0].FreeMemory)
+				}
+				return &mockLlm{}, nil
+			}
+			req := newScenarioRequestWithContext(t, t.Context(), "new", 0, nil, nil, 131072).req // 2 GiB of cache at the full context
+			req.opts.NumCtx, req.opts.NumGPU, req.numCtxAuto = 8192, tt.numGPU, !tt.explicit
+
+			require.Equal(t, tt.wantEvict, s.load(req, systemInfo, gpus, tt.loaded != nil))
+			require.Equal(t, tt.wantFit, fit)
+			if !tt.wantEvict {
+				require.Equal(t, tt.wantCtx, numCtx)
+			}
+		})
 	}
 }
 
@@ -2097,14 +2166,16 @@ func TestSchedLoadOOMReducesAutomaticContextBeforeRetry(t *testing.T) {
 	loadCrash := errors.New("cudaMalloc failed: out of memory")
 	var seenNumCtx []int
 	var seenNumBatch []int
-	s.newServerFn = func(systemInfo ml.SystemInfo, gpus []ml.DeviceInfo, model string, f *gguf.Model, adapters []string, projectors []string, opts api.Options, numParallel int, _ llm.LlamaServerConfig) (llm.LlamaServer, error) {
+	var seenFit []bool
+	s.newServerFn = func(systemInfo ml.SystemInfo, gpus []ml.DeviceInfo, model string, f *gguf.Model, adapters []string, projectors []string, opts api.Options, numParallel int, config llm.LlamaServerConfig) (llm.LlamaServer, error) {
 		seenNumCtx = append(seenNumCtx, opts.NumCtx)
 		seenNumBatch = append(seenNumBatch, opts.NumBatch)
+		seenFit = append(seenFit, config.FitContext)
 		return &mockLlm{modelPath: model, loadErr: loadCrash}, nil
 	}
 
 	scenario := newScenarioRequestWithContext(t, ctx, "crashing-model", 1*format.GigaByte, nil, nil, 131072)
-	scenario.req.opts.NumCtx = 262144
+	scenario.req.opts.NumCtx = defaultNumCtx
 	scenario.req.numCtxAuto = true
 	scenario.req.numBatchAuto = true
 	systemInfo := getSystemInfoFn()
@@ -2113,8 +2184,6 @@ func TestSchedLoadOOMReducesAutomaticContextBeforeRetry(t *testing.T) {
 	needEvict := s.load(scenario.req, systemInfo, gpus, true)
 	require.True(t, needEvict, "first automatic-context load OOM should signal eviction and retry")
 	require.True(t, scenario.req.oomRetryAttempted)
-	require.Equal(t, 32768, scenario.req.opts.NumCtx)
-	require.Equal(t, 1024, scenario.req.opts.NumBatch)
 	select {
 	case err := <-scenario.req.errCh:
 		t.Fatalf("errCh should be empty on first crash, got %v", err)
@@ -2123,8 +2192,9 @@ func TestSchedLoadOOMReducesAutomaticContextBeforeRetry(t *testing.T) {
 
 	needEvict = s.load(scenario.req, systemInfo, gpus, true)
 	require.False(t, needEvict, "second load OOM should not ask for another eviction")
-	require.Equal(t, []int{262144, 32768}, seenNumCtx)
-	require.Equal(t, []int{2048, 1024}, seenNumBatch)
+	require.Equal(t, []int{4096, 4096}, seenNumCtx)
+	require.Equal(t, []int{2048, 512}, seenNumBatch)
+	require.Equal(t, []bool{true, false}, seenFit)
 	select {
 	case err := <-scenario.req.errCh:
 		require.ErrorIs(t, err, loadCrash)
@@ -2199,7 +2269,7 @@ func TestSchedFirstLoadOOMReducesAutomaticContextAndRetries(t *testing.T) {
 	}
 
 	scenario := newScenarioRequestWithContext(t, ctx, "first-load-crashing-model", 1*format.GigaByte, nil, nil, 131072)
-	scenario.req.opts.NumCtx = 262144
+	scenario.req.opts.NumCtx = defaultNumCtx
 	scenario.req.numCtxAuto = true
 
 	s.pendingReqCh <- scenario.req
@@ -2207,8 +2277,8 @@ func TestSchedFirstLoadOOMReducesAutomaticContextAndRetries(t *testing.T) {
 
 	select {
 	case runner := <-scenario.req.successCh:
-		require.Equal(t, 32768, runner.Options.NumCtx)
-		require.Equal(t, []int{262144, 32768}, seenNumCtx)
+		require.Equal(t, 4096, runner.Options.NumCtx)
+		require.Equal(t, []int{4096, 4096}, seenNumCtx)
 	case err := <-scenario.req.errCh:
 		t.Fatalf("expected retry success, got error %v", err)
 	case <-ctx.Done():

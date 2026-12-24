@@ -42,8 +42,8 @@ type LlmRequest struct {
 	// evict-all-and-retry. Prevents infinite retry on persistent load failures.
 	oomRetryAttempted bool
 
-	// numCtxAuto is true when NumCtx came from Ollama's automatic VRAM-tier
-	// default rather than explicit request, model, or environment config.
+	// numCtxAuto is true when no request, model or environment setting chose
+	// NumCtx. It is then a minimum: runners report the context that fits.
 	numCtxAuto bool
 
 	// numBatchAuto is true when NumBatch came from Ollama's default options
@@ -201,6 +201,21 @@ func supportsContextShift(m *Model) bool {
 	}
 
 	return true
+}
+
+const defaultNumCtx = 4096
+
+// minAutoNumCtx is the smallest automatic context. Models get more when it fits
+// in GPU memory, and run partly on the CPU when even this doesn't.
+func minAutoNumCtx(gpus []ml.DeviceInfo) int {
+	var total uint64
+	for _, gpu := range gpus {
+		total += gpu.TotalMemory
+	}
+	if total >= 23*format.GibiByte { // 24 GB cards report slightly less
+		return 32768
+	}
+	return defaultNumCtx
 }
 
 func effectiveModelContext(numCtx int, f *gguf.Model) int {
@@ -576,11 +591,16 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 		sessionDuration = req.sessionDuration.Duration
 	}
 
+	if req.numCtxAuto {
+		req.opts.NumCtx = minAutoNumCtx(gpus)
+	}
+
 	s.loadedMu.Lock()
 	llama := s.activeLoading
 	var f *gguf.Model
 	loadGpus := gpus
 	var launchOpts api.Options
+	var fitContext bool
 
 	if llama == nil {
 		var err error
@@ -596,14 +616,25 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 
 			predictedCtx := effectiveLlamaServerContext(req.opts.NumCtx, f, numParallel)
 			predicted := llm.PredictServerVRAM(req.model.ModelPath, f, predictedCtx)
-			loadGpus, launchOpts = selectLlamaServerPlacement(systemInfo, gpus, predicted, req.opts)
-			availableForBatch, _, _ := availableMemoryForPlacement(systemInfo, loadGpus, launchOpts)
+			fullCtx, fullPredicted := predictedCtx, predicted
+			fitContext = completion && len(gpus) > 0 && req.canFitContext(f)
+			if fitContext {
+				fullCtx = modelTrainContext(f) * numParallel
+				fullPredicted = llm.PredictServerVRAM(req.model.ModelPath, f, fullCtx)
+			}
+
+			loadGpus, launchOpts = selectLlamaServerPlacement(systemInfo, gpus, fullPredicted, req.opts)
+			availableForBatch, _, systemLimited := availableMemoryForPlacement(systemInfo, loadGpus, launchOpts)
 			flashAttention := llm.LlamaServerFlashAttention(loadGpus)
-			req.applyAutomaticGenerationBatch(completion, predictedCtx, predicted, availableForBatch, flashAttention, loadGpus)
+			req.applyAutomaticGenerationBatch(completion, fullCtx, predicted, availableForBatch, flashAttention, loadGpus)
 			launchOpts.NumBatch = req.opts.NumBatch
 			var batchMemory uint64
 			launchOpts.NumBatch, batchMemory = llm.LlamaServerBatch(f, launchOpts, completion)
 			predictedForLoad := predicted + batchMemory
+			// Load beside another chat model only at the full context.
+			if fitContext && s.chatModelLoadedLocked() {
+				predictedCtx, predictedForLoad = fullCtx, fullPredicted+batchMemory
+			}
 
 			// Pre-flight check: estimate whether the model fits in remaining memory.
 			// llama-server auto-detects layers based on available VRAM, so if
@@ -633,10 +664,22 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 					"system_limited", systemLimited)
 			}
 
+			// A GPU that shares memory with the CPU can report memory other apps
+			// are using. Grow the context only into what is actually free.
+			if fitContext && systemLimited && len(loadGpus) == 1 {
+				if predictedForLoad > availableForBatch*80/100 {
+					fitContext = false
+				} else {
+					loadGpus = []ml.DeviceInfo{loadGpus[0]}
+					loadGpus[0].FreeMemory = availableForBatch
+				}
+			}
+
 			launchOpts = s.applyLlamaServerMmapDefaults(req, launchOpts, systemInfo, loadGpus, f, numParallel)
 
 			config := llamaServerConfigForModel(req.model)
 			config.ContextShift = launchContextShift(req.shift, req.model)
+			config.FitContext = fitContext
 			llama, err = s.newServerFn(systemInfo, loadGpus, req.model.ModelPath, f, req.model.AdapterPaths, req.model.ProjectorPaths, launchOpts, numParallel, config)
 			if err != nil {
 				// some older models are not compatible with newer versions of llama.cpp
@@ -709,25 +752,11 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 		loadedCount := len(s.loaded)
 		s.loadedMu.Unlock()
 		otherLoaded := loadedCount > 0
-		if !req.oomRetryAttempted && llm.IsOutOfMemory(err) {
-			if oldNumCtx, effectiveNumCtx, newNumCtx, oldNumBatch, newNumBatch, ok := req.reduceAutoNumCtxForLoadOOM(f, numParallel, completion, systemInfo, loadGpus, launchOpts); ok {
-				req.oomRetryAttempted = true
-				slog.Warn("llama-server load failed; reducing automatic context and retrying once",
-					"model", req.model.ModelPath,
-					"old_num_ctx", oldNumCtx,
-					"effective_num_ctx", effectiveNumCtx,
-					"new_num_ctx", newNumCtx,
-					"old_num_batch", oldNumBatch,
-					"new_num_batch", newNumBatch,
-					"loaded_count", loadedCount,
-					"evict_all", otherLoaded,
-					"error", err)
-				return true
-			}
-		}
-		if otherLoaded && !req.oomRetryAttempted && llm.IsOutOfMemory(err) {
+		// The retry uses the minimum context.
+		if !req.oomRetryAttempted && llm.IsOutOfMemory(err) && (otherLoaded || fitContext) {
 			req.oomRetryAttempted = true
-			slog.Warn("llama-server load failed; evicting all other models and retrying once", "model", req.model.ModelPath, "error", err)
+			slog.Warn("llama-server load failed; evicting all other models and retrying once",
+				"model", req.model.ModelPath, "fit_context", fitContext, "loaded_count", loadedCount, "error", err)
 			return true
 		}
 
@@ -829,32 +858,22 @@ iGPUScan:
 	return false
 }
 
-func (req *LlmRequest) reduceAutoNumCtxForLoadOOM(f *gguf.Model, numParallel int, completion bool, systemInfo ml.SystemInfo, gpus []ml.DeviceInfo, launchOpts api.Options) (oldNumCtx, effectiveNumCtx, newNumCtx, oldNumBatch, newNumBatch int, ok bool) {
-	if !req.numCtxAuto {
-		return 0, 0, 0, 0, 0, false
-	}
+// canFitContext reports whether llama-server may pick the largest context that
+// fits. Out-of-memory retries and models split with num_gpu keep a fixed size.
+func (req *LlmRequest) canFitContext(f *gguf.Model) bool {
+	return req.numCtxAuto && !req.oomRetryAttempted &&
+		!explicitPartialGPUOffload(req.opts, f) && req.opts.NumCtx < modelTrainContext(f)
+}
 
-	oldNumCtx = req.opts.NumCtx
-	oldNumBatch = req.opts.NumBatch
-	effectiveNumCtx = oldNumCtx
-	if f != nil {
-		if trainCtx := int(f.KV().ContextLength()); trainCtx > 0 && effectiveNumCtx > trainCtx {
-			effectiveNumCtx = trainCtx
+// chatModelLoadedLocked ignores embedding models: they are small, and
+// unloading one for every chat would reload it on the next search.
+func (s *Scheduler) chatModelLoadedLocked() bool {
+	for _, r := range s.loaded {
+		if m := r.model.Load(); m != nil && m.CheckCapabilities(model.CapabilityCompletion) == nil {
+			return true
 		}
 	}
-
-	newNumCtx, ok = nextLowerAutoNumCtx(effectiveNumCtx)
-	if !ok || newNumCtx >= oldNumCtx {
-		return 0, 0, 0, 0, 0, false
-	}
-
-	req.opts.NumCtx = newNumCtx
-	predictedCtx := effectiveLlamaServerContext(req.opts.NumCtx, f, numParallel)
-	predictedVRAM := llm.PredictServerVRAM(req.model.ModelPath, f, predictedCtx)
-	available, _, _ := availableMemoryForPlacement(systemInfo, gpus, launchOpts)
-	req.applyAutomaticGenerationBatch(completion, predictedCtx, predictedVRAM, available, llm.LlamaServerFlashAttention(gpus), gpus)
-	newNumBatch = req.opts.NumBatch
-	return oldNumCtx, effectiveNumCtx, newNumCtx, oldNumBatch, newNumBatch, true
+	return false
 }
 
 func explicitPartialGPUOffload(opts api.Options, f *gguf.Model) bool {
@@ -968,17 +987,6 @@ func nextLowerGenerationBatch(batch int) int {
 		return llamaServerGenerationBatchMedium
 	default:
 		return llamaServerGenerationBatchDefault
-	}
-}
-
-func nextLowerAutoNumCtx(numCtx int) (int, bool) {
-	switch {
-	case numCtx > 32768:
-		return 32768, true
-	case numCtx > 4096:
-		return 4096, true
-	default:
-		return 0, false
 	}
 }
 

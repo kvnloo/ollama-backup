@@ -130,10 +130,11 @@ func run(runnerCtx context.Context, modelName string, port, contextHint int) err
 	mux.HandleFunc("POST /v1/score", runner.scoreHandler)
 	mux.HandleFunc("GET /v1/status", func(w http.ResponseWriter, r *http.Request) {
 		resp := statusResponse{
-			Status:        0,
-			Progress:      100,
-			ContextLength: runner.contextLength,
-			Memory:        memoryCache.Memory(),
+			Status:           0,
+			Progress:         100,
+			ContextLength:    runner.contextLength,
+			Memory:           memoryCache.Memory(),
+			FullContextBytes: runner.fullContextBytes,
 		}
 		if em, ok := runner.Model.(interface{ EmbeddingDimensions() []int }); ok {
 			resp.EmbeddingDimensions = em.EmbeddingDimensions()

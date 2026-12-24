@@ -244,12 +244,8 @@ func (r *Runner) loadModel(modelName string) (weights []*mlx.Array, err error) {
 		r.cache = newPrefixCache(slices.Concat(caches, draftCaches))
 		r.Sampler = sample.New(r.contextLength)
 		r.spec = newSpeculation(r, pipelineSlot, draftModel, caches, draftCaches)
-		var capacity int
-		if r.parallel <= 0 && mlx.MetalIsAvailable() {
-			capacity = parallelContextLength(r.contextLength, r.parallelContext)
-		}
-		width, fullContextBytes := modelShapes(m, draftModel, capacity)
-		r.fullContextBytes = fullContextBytes
+		var width int
+		width, r.fullContextBytes = modelShapes(m, draftModel, parallelContextLength(r.contextLength, r.parallelContext))
 		r.grammarEngine = newGrammarEngine(width, r.Tokenizer)
 
 		return w

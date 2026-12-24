@@ -39,8 +39,9 @@ type Client struct {
 	port                int
 	modelName           string
 	contextLength       atomic.Int64
-	softContextLength   int // recommended limit to avoid poor performance
+	softContextLength   int // recommended limit, or the minimum when automatic
 	numCtxAuto          bool
+	cacheBudget         int64 // memory left for caches after loading the model
 	memory              atomic.Uint64
 	embeddingDimensions atomic.Value // []int
 	done                chan struct{}
@@ -342,16 +343,28 @@ func (c *Client) ContextLength() int {
 	return int(c.contextLength.Load())
 }
 
-func (c *Client) reportedContextLength(modelContextLength int) int {
-	if c.softContextLength > 0 && (modelContextLength == 0 || c.softContextLength < modelContextLength) {
-		return c.softContextLength
+// reportedContextLength returns the configured context, or when automatic the
+// largest one whose caches fit in memory. Requests may still go past it.
+func (c *Client) reportedContextLength(trained int, fullContextBytes int64) int {
+	length := c.softContextLength
+	if trained == 0 {
+		return length
 	}
-	return modelContextLength
+	if c.numCtxAuto {
+		if fullContextBytes <= 0 {
+			return trained
+		}
+		// Caches grow linearly up to the projected length.
+		bytesPerToken := float64(fullContextBytes) / float64(parallelContextLength(trained, 0))
+		budget := float64(c.cacheBudget) / float64(max(1, envconfig.NumParallel()))
+		length = max(length, int(budget/bytesPerToken))
+	}
+	return min(length, trained)
 }
 
 func (c *Client) parallelContextHint() int {
-	// The VRAM-tier default is a soft limit. Only an explicitly configured
-	// context should reduce the per-slot memory projection.
+	// Only an explicitly configured context should reduce the per-slot memory
+	// projection.
 	if c.numCtxAuto {
 		return 0
 	}
@@ -460,10 +473,15 @@ func (c *Client) Load(ctx context.Context, systemInfo ml.SystemInfo, gpus []ml.D
 		modelSize := c.memory.Load()
 		// We currently only use the first GPU with MLX
 		available := gpus[0].FreeMemory
-		if requireFull && gpus[0].Integrated && systemInfo.FreeMemory > 0 && systemInfo.FreeMemory < available {
-			available = systemInfo.FreeMemory
+		free := available
+		if gpus[0].Integrated && systemInfo.FreeMemory > 0 {
+			free = min(free, systemInfo.FreeMemory)
+		}
+		if requireFull {
+			available = free
 		}
 		overhead := gpus[0].MinimumMemory() + envconfig.GpuOverhead()
+		c.cacheBudget = int64(free) - int64(overhead) - int64(modelSize) - parallelWorkspace
 		if available > overhead {
 			available -= overhead
 		} else {
@@ -627,6 +645,9 @@ type statusResponse struct {
 	ContextLength int
 	Memory        uint64
 
+	// FullContextBytes estimates one client's caches at the projected context.
+	FullContextBytes int64
+
 	// EmbeddingDimensions lists the model's trained matryoshka truncation
 	// sizes, when it declares any.
 	EmbeddingDimensions []int
@@ -663,7 +684,7 @@ func (c *Client) Ping(ctx context.Context) error {
 		return err
 	}
 
-	c.contextLength.Store(int64(c.reportedContextLength(status.ContextLength)))
+	c.contextLength.Store(int64(c.reportedContextLength(status.ContextLength, status.FullContextBytes)))
 	c.memory.Store(status.Memory)
 	c.embeddingDimensions.Store(status.EmbeddingDimensions)
 

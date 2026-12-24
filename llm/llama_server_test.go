@@ -2623,6 +2623,47 @@ func TestMMProjFitTargetExtraEnvs(t *testing.T) {
 			t.Fatalf("user env should not be overridden, got extra env %q", got[llamaArgFitTargetEnv])
 		}
 	})
+	t.Run("adds memory other models use on Metal when fitting the context", func(t *testing.T) {
+		launch := newLaunch(nil)
+		launch.gpus = []ml.DeviceInfo{{DeviceID: ml.DeviceID{Library: "Metal"}, TotalMemory: 24 << 30, FreeMemory: 20 << 30}}
+		assertFitTarget(t, launch.extraEnvsForStart(), projectorPadMiB)
+
+		launch.config.FitContext = true
+		assertFitTarget(t, launch.extraEnvsForStart(), projectorPadMiB+4096)
+
+		launch.projectors = nil
+		assertFitTarget(t, launch.extraEnvsForStart(), defaultFitTargetMiB+4096)
+	})
+	t.Run("leaves room for a small draft model in the default target", func(t *testing.T) {
+		launch := newLaunch(nil)
+		launch.config.DraftModelPath = filepath.Join(t.TempDir(), "draft.gguf")
+		if err := os.WriteFile(launch.config.DraftModelPath, nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		setSize := func(mib int64) {
+			t.Helper()
+			if err := os.Truncate(launch.config.DraftModelPath, mib*bytesPerMiB); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		setSize(400)
+		assertFitTarget(t, launch.extraEnvsForStart(), projectorPadMiB-400)
+
+		launch.projectors = nil
+		assertFitTarget(t, launch.extraEnvsForStart(), defaultFitTargetMiB-400)
+
+		launch.opts.DraftNumPredict = 0
+		if got, ok := launch.extraEnvsForStart()[llamaArgFitTargetEnv]; ok {
+			t.Fatalf("fit target = %q with drafting off, want none", got)
+		}
+
+		launch.opts.DraftNumPredict = 4
+		setSize(700)
+		if got, ok := launch.extraEnvsForStart()[llamaArgFitTargetEnv]; ok {
+			t.Fatalf("fit target = %q for a large draft model, want none", got)
+		}
+	})
 }
 
 func TestMMProjMemoryRequirement(t *testing.T) {
@@ -2699,6 +2740,29 @@ func TestAppendJinjaArgs(t *testing.T) {
 				t.Fatalf("appendJinjaArgs = %v, want %v", got, tt.want)
 			}
 		})
+	}
+}
+
+func TestAppendContextArgs(t *testing.T) {
+	opts := api.Options{Runner: api.Runner{NumCtx: 4096}}
+	if got, want := appendContextArgs(nil, opts, false, 2), []string{"-c", "8192"}; !slices.Equal(got, want) {
+		t.Errorf("fixed context = %v, want %v", got, want)
+	}
+	// --fit-ctx is already per slot.
+	if got, want := appendContextArgs(nil, opts, true, 2), []string{"--fit-ctx", "4096"}; !slices.Equal(got, want) {
+		t.Errorf("fitted context = %v, want %v", got, want)
+	}
+}
+
+func TestLoadedContextLength(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `{"default_generation_settings":{"n_ctx":41216}}`)
+	}))
+	defer srv.Close()
+
+	s := &llamaServerRunner{port: srv.Listener.Addr().(*net.TCPAddr).Port}
+	if got, err := s.loadedContextLength(t.Context()); err != nil || got != 41216 {
+		t.Fatalf("loadedContextLength = %d, %v; want 41216, nil", got, err)
 	}
 }
 

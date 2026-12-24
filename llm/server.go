@@ -78,8 +78,11 @@ type LlamaServer interface {
 }
 
 type LlamaServerConfig struct {
-	DisableJinja         bool
-	ContextShift         bool
+	DisableJinja bool
+	ContextShift bool
+	// FitContext lets llama-server use the largest context that fits in memory,
+	// with NumCtx as the minimum.
+	FitContext           bool
 	EnableMTP            bool
 	ManifestDigest       string
 	DraftModelPath       string
