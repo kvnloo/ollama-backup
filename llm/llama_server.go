@@ -865,6 +865,10 @@ func shouldDisableMMProjOffload(opts api.Options, gpus []ml.DeviceInfo, modelLay
 
 	for _, gpu := range gpus {
 		memory := gpu.FreeMemory
+		if memory == 0 && gpu.BackendFreeMemory > 0 {
+			// Reservations exhausted this GPU. Its free memory is known.
+			return true, "limited-vram"
+		}
 		if memory == 0 || (gpu.TotalMemory > 0 && gpu.TotalMemory < memory) {
 			memory = gpu.TotalMemory
 		}
@@ -881,12 +885,19 @@ func (launch llamaServerLaunchConfig) extraEnvsForStart() map[string]string {
 	if !ok {
 		pad = defaultFitTargetMiB
 	}
-	if launch.config.FitContext {
-		pad += launch.hiddenMiB()
-	}
 	pad -= launch.smallDraftMiB()
-	if pad == defaultFitTargetMiB {
-		return launch.extraEnvs
+
+	// A single target is broadcast to every GPU. Supply one per visible
+	// device when reservations differ, including on fixed-context retries.
+	reserved := make([]uint64, max(1, len(launch.gpus)))
+	for i, gpu := range launch.gpus {
+		reserved[i] = launch.hiddenMiB(gpu)
+	}
+	if slices.Min(reserved) == slices.Max(reserved) {
+		if pad+reserved[0] == defaultFitTargetMiB {
+			return launch.extraEnvs
+		}
+		reserved = reserved[:1]
 	}
 
 	if existing, ok := launch.extraEnvs[llamaArgFitTargetEnv]; ok {
@@ -895,37 +906,33 @@ func (launch llamaServerLaunchConfig) extraEnvsForStart() map[string]string {
 			slog.Warn("invalid llama-server fit target", "env", llamaArgFitTargetEnv, "value", existing, "error", err)
 			return launch.extraEnvs
 		}
-
-		envs := cloneStringMap(launch.extraEnvs)
-		envs[llamaArgFitTargetEnv] = strconv.FormatUint(existingTarget+pad, 10)
-		return envs
-	}
-
-	if _, ok := os.LookupEnv(llamaArgFitTargetEnv); ok {
-		// Preserve an inherited user override. SetupLlamaServerCommandEnv
-		// will pass it through unless extraEnvs overrides it.
+		pad += existingTarget
+	} else if _, ok := os.LookupEnv(llamaArgFitTargetEnv); ok {
+		// Preserve an inherited user override.
 		return launch.extraEnvs
 	}
 
+	values := make([]string, len(reserved))
+	for i, mib := range reserved {
+		values[i] = strconv.FormatUint(pad+mib, 10)
+	}
 	envs := cloneStringMap(launch.extraEnvs)
-	envs[llamaArgFitTargetEnv] = strconv.FormatUint(pad, 10)
+	envs[llamaArgFitTargetEnv] = strings.Join(values, ",")
 	return envs
 }
 
-// hiddenMiB returns memory in use that llama-server sees as free. Metal only
-// reports a process's own memory.
-func (launch llamaServerLaunchConfig) hiddenMiB() uint64 {
-	var hidden uint64
-	for _, gpu := range launch.gpus {
-		reported := gpu.BackendFreeMemory
-		if gpu.Library == "Metal" {
-			reported = gpu.TotalMemory
-		}
-		if reported > gpu.FreeMemory {
-			hidden = max(hidden, reported-gpu.FreeMemory)
-		}
+// hiddenMiB returns the memory llama-server sees as free that the scheduler
+// has set aside. Round up so a partial MiB stays reserved.
+func (launch llamaServerLaunchConfig) hiddenMiB(gpu ml.DeviceInfo) uint64 {
+	reported := gpu.BackendFreeMemory
+	if gpu.Library == "Metal" && (launch.config.FitContext || reported > 0) {
+		// Metal reports only this process's allocations.
+		reported = gpu.TotalMemory
 	}
-	return hidden / bytesPerMiB
+	if reported <= gpu.FreeMemory {
+		return 0
+	}
+	return (reported - gpu.FreeMemory + bytesPerMiB - 1) / bytesPerMiB
 }
 
 // smallDraftMiB returns the size of a separate draft model that fits in the
