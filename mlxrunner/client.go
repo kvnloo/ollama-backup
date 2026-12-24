@@ -343,6 +343,16 @@ func (c *Client) ContextLength() int {
 	return int(c.contextLength.Load())
 }
 
+// RaiseContextMinimum raises the minimum reported on the next Ping. Automatic
+// contexts use the same parallelism hint regardless of the minimum.
+func (c *Client) RaiseContextMinimum(length int) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.numCtxAuto {
+		c.softContextLength = max(c.softContextLength, length)
+	}
+}
+
 // reportedContextLength returns the configured context, or when automatic the
 // largest one whose caches fit in memory. Requests may still go past it.
 func (c *Client) reportedContextLength(trained int, fullContextBytes int64, parallel int) int {
@@ -685,7 +695,9 @@ func (c *Client) Ping(ctx context.Context) error {
 		return err
 	}
 
+	c.mu.Lock()
 	c.contextLength.Store(int64(c.reportedContextLength(status.ContextLength, status.FullContextBytes, status.Parallel)))
+	c.mu.Unlock()
 	c.memory.Store(status.Memory)
 	c.embeddingDimensions.Store(status.EmbeddingDimensions)
 

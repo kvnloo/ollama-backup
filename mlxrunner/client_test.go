@@ -38,16 +38,27 @@ func TestClientPingUsesRunnerParallelism(t *testing.T) {
 	}))
 	defer srv.Close()
 	client := &Client{
-		port:        srv.Listener.Addr().(*net.TCPAddr).Port,
-		client:      srv.Client(),
-		numCtxAuto:  true,
-		cacheBudget: 32 << 30,
+		port:       srv.Listener.Addr().(*net.TCPAddr).Port,
+		client:     srv.Client(),
+		numCtxAuto: true,
 	}
-	if err := client.Ping(t.Context()); err != nil {
-		t.Fatal(err)
-	}
-	if got, want := client.ContextLength(), 256<<10; got != want {
-		t.Fatalf("context per slot = %d, want %d", got, want)
+	for _, tc := range []struct {
+		budget        int64
+		minimum, want int
+	}{
+		{32 << 30, 4096, 256 << 10},
+		{0, 4096, 4096},
+		{0, 16384, 16384},
+		{0, 4096, 16384}, // keep the larger window after using tools
+	} {
+		client.cacheBudget = tc.budget
+		client.RaiseContextMinimum(tc.minimum)
+		if err := client.Ping(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if got := client.ContextLength(); got != tc.want {
+			t.Fatalf("minimum %d: context = %d, want %d", tc.minimum, got, tc.want)
+		}
 	}
 }
 

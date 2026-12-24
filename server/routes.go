@@ -132,6 +132,11 @@ func init() {
 
 var errRequired = errors.New("is required")
 
+const (
+	defaultNumCtx = 4096
+	toolNumCtx    = 16384
+)
+
 func (s *Server) modelOptions(model *Model, requestOpts map[string]any) (api.Options, error) {
 	return s.modelOptionsWithEmbeddingBatchDefault(model, requestOpts, shouldApplyEmbeddingBatchDefault(model, requestOpts))
 }
@@ -281,6 +286,10 @@ func (s *Server) scheduleRunnerForModel(ctx context.Context, m *Model, caps []mo
 	opts, err := s.modelOptionsWithEmbeddingBatchDefault(m, requestOpts, embeddingBatchDefault)
 	if err != nil {
 		return nil, nil, nil, err
+	}
+	if numCtxAuto && slices.Contains(caps, model.CapabilityTools) {
+		// Leave room for the request's tool definitions and results.
+		opts.NumCtx = toolNumCtx
 	}
 
 	runnerCh, errCh := s.sched.getRunner(ctx, m, opts, keepAlive, numCtxAuto, numBatchAuto, shift)

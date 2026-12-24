@@ -203,22 +203,6 @@ func supportsContextShift(m *Model) bool {
 	return true
 }
 
-const defaultNumCtx = 4096
-
-// minAutoNumCtx is the smallest automatic context. Models get more when it fits
-// in GPU memory, and run partly on the CPU when even this doesn't.
-func minAutoNumCtx(gpus []ml.DeviceInfo) int {
-	overhead := envconfig.GpuOverhead()
-	var total uint64
-	for _, gpu := range gpus {
-		total += gpu.TotalMemory - min(gpu.TotalMemory, overhead)
-	}
-	if total >= 23*format.GibiByte { // 24 GB cards report slightly less
-		return 32768
-	}
-	return defaultNumCtx
-}
-
 func effectiveModelContext(numCtx int, f *gguf.Model) int {
 	return effectiveContext(numCtx, modelTrainContext(f))
 }
@@ -592,10 +576,6 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 		sessionDuration = req.sessionDuration.Duration
 	}
 
-	if req.numCtxAuto {
-		req.opts.NumCtx = minAutoNumCtx(gpus)
-	}
-
 	s.loadedMu.Lock()
 	llama := s.activeLoading
 	var f *gguf.Model
@@ -615,25 +595,19 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 				return false
 			}
 
-			// Place for the largest context we might use, then set the minimum
-			// from the GPUs actually selected for this model.
-			var fitLimit int
-			if completion && len(gpus) > 0 && req.canFitContext(f) {
-				fitLimit = modelTrainContext(f) * numParallel
-			}
+			// Choose GPUs for the largest context we might use.
 			predictedCtx := effectiveLlamaServerContext(req.opts.NumCtx, f, numParallel)
-			placementVRAM := llm.PredictServerVRAM(req.model.ModelPath, f, max(predictedCtx, fitLimit))
-			loadGpus, launchOpts = selectLlamaServerPlacement(systemInfo, gpus, placementVRAM, req.opts)
-			if req.numCtxAuto && len(loadGpus) < len(gpus) {
-				req.opts.NumCtx = minAutoNumCtx(loadGpus)
-				launchOpts.NumCtx = req.opts.NumCtx
-				predictedCtx = effectiveLlamaServerContext(req.opts.NumCtx, f, numParallel)
+			fitLimit := predictedCtx
+			if completion && len(gpus) > 0 && req.canFitContext(f) {
+				fitLimit = max(predictedCtx, modelTrainContext(f)*numParallel)
 			}
 			fitContext = fitLimit > predictedCtx
+			placementVRAM := llm.PredictServerVRAM(req.model.ModelPath, f, fitLimit)
+			loadGpus, launchOpts = selectLlamaServerPlacement(systemInfo, gpus, placementVRAM, req.opts)
 
 			freeMemory, gpuFreeMemory, systemLimited := availableMemoryForPlacement(systemInfo, loadGpus, launchOpts)
 			flashAttention := llm.LlamaServerFlashAttention(loadGpus)
-			req.applyAutomaticGenerationBatch(completion, max(predictedCtx, fitLimit), flashAttention, loadGpus)
+			req.applyAutomaticGenerationBatch(completion, fitLimit, flashAttention, loadGpus)
 			launchOpts.NumBatch = req.opts.NumBatch
 			var batchMemory uint64
 			launchOpts.NumBatch, batchMemory = llm.LlamaServerBatch(f, launchOpts, completion)
@@ -1466,10 +1440,16 @@ func (runner *runnerRef) reloadReason(ctx context.Context, req *LlmRequest) stri
 	optsNew := req.opts.Runner
 	optsNew.NumCtx = effectiveContext(optsNew.NumCtx, runner.trainContext)
 	if req.numCtxAuto {
-		// A fixed context can match the placeholder before Auto has had a
-		// chance to size the context for this model and hardware.
 		if !runner.numCtxAuto {
 			return "automatic context requested for a fixed-context runner"
+		}
+		if optsNew.NumCtx > optsExisting.NumCtx {
+			// MLX grows its cache on demand. llama.cpp needs a new runner.
+			mlx, ok := runner.llama.(*mlxrunner.Client)
+			if !ok {
+				return "loaded context is below the requested minimum"
+			}
+			mlx.RaiseContextMinimum(optsNew.NumCtx)
 		}
 		optsNew.NumCtx = optsExisting.NumCtx
 	}

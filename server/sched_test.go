@@ -2,6 +2,7 @@ package server
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"log/slog"
@@ -221,6 +222,43 @@ func TestSchedLoadStoresEffectiveExplicitContextLength(t *testing.T) {
 	}
 }
 
+func TestSchedAutomaticContextWithTools(t *testing.T) {
+	t.Setenv("OLLAMA_CONTEXT_LENGTH", "")
+	t.Setenv("OLLAMA_KEEP_ALIVE", "5m")
+	m := newScenarioRequestWithContext(t, t.Context(), "chat", 0, nil, nil, 131072).req.model
+	m.Config.Capabilities = []string{"completion", "tools"}
+	s := &Server{sched: InitScheduler(t.Context())}
+	s.sched.getGpuFn = getGpuFn
+	s.sched.getSystemInfoFn = getSystemInfoFn
+	var launches []int
+	s.sched.newServerFn = func(_ ml.SystemInfo, _ []ml.DeviceInfo, path string, _ *gguf.Model, _, _ []string, opts api.Options, _ int, _ llm.LlamaServerConfig) (llm.LlamaServer, error) {
+		launches = append(launches, opts.NumCtx)
+		return &mockLlm{modelPath: path, contextLength: opts.NumCtx}, nil
+	}
+	s.sched.Run(t.Context())
+
+	chat := []model.Capability{model.CapabilityCompletion}
+	tools := []model.Capability{model.CapabilityCompletion, model.CapabilityTools}
+	for _, tt := range []struct {
+		caps []model.Capability
+		opts map[string]any
+		want int
+	}{
+		{chat, nil, 4096},
+		{tools, nil, 16384},
+		{chat, nil, 16384}, // reuse the larger window
+		{tools, nil, 16384},
+		{tools, map[string]any{"num_ctx": 8192.0}, 8192},
+	} {
+		ctx, cancel := context.WithCancel(t.Context())
+		_, _, opts, err := s.scheduleRunnerForModel(ctx, m, tt.caps, tt.opts, nil, nil)
+		cancel()
+		require.NoError(t, err)
+		require.Equal(t, tt.want, opts.NumCtx)
+	}
+	require.Equal(t, []int{4096, 16384, 8192}, launches)
+}
+
 func TestSchedFitsAutomaticContext(t *testing.T) {
 	chat := &Model{Config: model.ConfigV2{Capabilities: []string{"completion"}}}
 	embedding := &Model{Config: model.ConfigV2{Capabilities: []string{"embedding"}}}
@@ -236,39 +274,38 @@ func TestSchedFitsAutomaticContext(t *testing.T) {
 		gpus       int
 		spread     bool
 		fitEnv     string
-		explicit   bool
+		fixedCtx   int
 		retry      bool
 		numGPU     int
 		wantEvict  bool
 		wantFit    bool
 		wantFree   uint64
-		wantCtx    int // the minimum when wantFit is set
 	}{
-		{name: "small gpu", total: 8, free: 8 * format.GigaByte, gpus: 1, numGPU: -1, wantFit: true, wantCtx: 4096},
-		{name: "large gpu", total: 24, free: 24 * format.GigaByte, gpus: 1, numGPU: -1, wantFit: true, wantCtx: 32768},
-		{name: "two gpus spread", total: 12, free: 12 * format.GigaByte, gpus: 2, spread: true, numGPU: -1, wantFit: true, wantCtx: 32768},
-		{name: "two gpus compacted onto one", total: 12, free: 12 * format.GigaByte, gpus: 2, numGPU: -1, wantFit: true, wantCtx: 4096},
-		{name: "fit off", fitEnv: "off", total: 12, free: 12 * format.GigaByte, gpus: 1, numGPU: -1, wantCtx: 4096},
-		{name: "fit disabled keeps large gpu minimum", fitEnv: "disabled", total: 24, free: 24 * format.GigaByte, gpus: 1, numGPU: -1, wantCtx: 32768},
-		{name: "fit false beside chat model", fitEnv: "false", loaded: chat, total: 8, free: format.GigaByte, gpus: 1, numGPU: -1, wantCtx: 4096},
-		{name: "fit zero", fitEnv: "0", total: 8, free: 8 * format.GigaByte, gpus: 1, numGPU: -1, wantCtx: 4096},
-		{name: "reserved memory lowers minimum", total: 24, free: 24 * format.GibiByte, overhead: 4 * format.GibiByte, gpus: 1, numGPU: -1, wantFit: true, wantFree: 20 * format.GibiByte, wantCtx: 4096},
-		{name: "reserved per GPU", total: 12, free: 12 * format.GibiByte, overhead: format.GibiByte, gpus: 2, spread: true, numGPU: -1, wantFit: true, wantFree: 11 * format.GibiByte, wantCtx: 4096},
-		{name: "reservation stacks with other apps", total: 24, free: 18 * format.GibiByte, reported: 24 * format.GibiByte, overhead: 4 * format.GibiByte, gpus: 1, numGPU: -1, wantFit: true, wantFree: 14 * format.GibiByte, wantCtx: 4096},
-		{name: "reservation exceeds GPU memory", total: 8, free: 8 * format.GibiByte, overhead: 9 * format.GibiByte, gpus: 1, numGPU: -1, wantCtx: 4096},
-		{name: "cpu only", numGPU: -1, wantCtx: 4096},
-		{name: "explicit num_ctx", total: 24, free: 24 * format.GigaByte, gpus: 1, explicit: true, numGPU: -1, wantCtx: 8192},
-		{name: "all layers with num_gpu", total: 24, free: 24 * format.GigaByte, gpus: 1, numGPU: 99, wantFit: true, wantCtx: 32768},
-		{name: "some layers with num_gpu", total: 24, free: 24 * format.GigaByte, gpus: 1, numGPU: 1, wantCtx: 32768},
-		{name: "beside chat model with room for full context", loaded: chat, total: 8, free: 4 * format.GigaByte, gpus: 1, numGPU: -1, wantFit: true, wantCtx: 4096},
+		{name: "small gpu", total: 8, free: 8 * format.GigaByte, gpus: 1, numGPU: -1, wantFit: true},
+		{name: "large gpu", total: 24, free: 24 * format.GigaByte, gpus: 1, numGPU: -1, wantFit: true},
+		{name: "two gpus spread", total: 12, free: 12 * format.GigaByte, gpus: 2, spread: true, numGPU: -1, wantFit: true},
+		{name: "two gpus compacted onto one", total: 12, free: 12 * format.GigaByte, gpus: 2, numGPU: -1, wantFit: true},
+		{name: "fit off", fitEnv: "off", total: 12, free: 12 * format.GigaByte, gpus: 1, numGPU: -1},
+		{name: "fit disabled on large gpu", fitEnv: "disabled", total: 24, free: 24 * format.GigaByte, gpus: 1, numGPU: -1},
+		{name: "fit false beside chat model", fitEnv: "false", loaded: chat, total: 8, free: format.GigaByte, gpus: 1, numGPU: -1},
+		{name: "fit zero", fitEnv: "0", total: 8, free: 8 * format.GigaByte, gpus: 1, numGPU: -1},
+		{name: "reserved memory", total: 24, free: 24 * format.GibiByte, overhead: 4 * format.GibiByte, gpus: 1, numGPU: -1, wantFit: true, wantFree: 20 * format.GibiByte},
+		{name: "reserved per GPU", total: 12, free: 12 * format.GibiByte, overhead: format.GibiByte, gpus: 2, spread: true, numGPU: -1, wantFit: true, wantFree: 11 * format.GibiByte},
+		{name: "reservation stacks with other apps", total: 24, free: 18 * format.GibiByte, reported: 24 * format.GibiByte, overhead: 4 * format.GibiByte, gpus: 1, numGPU: -1, wantFit: true, wantFree: 14 * format.GibiByte},
+		{name: "reservation exceeds GPU memory", total: 8, free: 8 * format.GibiByte, overhead: 9 * format.GibiByte, gpus: 1, numGPU: -1},
+		{name: "cpu only", numGPU: -1},
+		{name: "explicit num_ctx", total: 24, free: 24 * format.GigaByte, gpus: 1, fixedCtx: 8192, numGPU: -1},
+		{name: "all layers with num_gpu", total: 24, free: 24 * format.GigaByte, gpus: 1, numGPU: 99, wantFit: true},
+		{name: "some layers with num_gpu", total: 24, free: 24 * format.GigaByte, gpus: 1, numGPU: 1},
+		{name: "beside chat model with room for full context", loaded: chat, total: 8, free: 4 * format.GigaByte, gpus: 1, numGPU: -1, wantFit: true},
 		{name: "beside chat model without room for full context", loaded: chat, total: 8, free: 1 * format.GigaByte, gpus: 1, numGPU: -1, wantEvict: true},
-		{name: "beside embedding model", loaded: embedding, total: 8, free: 1 * format.GigaByte, gpus: 1, numGPU: -1, wantFit: true, wantCtx: 4096},
-		{name: "shared memory with free ram", total: 8, free: 8 * format.GigaByte, systemFree: 1 * format.GigaByte, gpus: 1, numGPU: -1, wantFit: true, wantFree: 800 * format.MegaByte, wantCtx: 4096},
-		{name: "shared memory leaves headroom after the reservation", total: 122, free: 115 * format.GibiByte, systemFree: 115 * format.GibiByte, overhead: 44 * format.GibiByte, gpus: 1, numGPU: -1, wantFit: true, wantFree: 71 * format.GibiByte * 80 / 100, wantCtx: 32768},
-		{name: "shared memory without free ram", total: 8, free: 8 * format.GigaByte, systemFree: 50 * format.MegaByte, gpus: 1, numGPU: -1, wantFree: 40 * format.MegaByte, wantCtx: 4096},
-		{name: "retry keeps shared memory limit", total: 8, free: 8 * format.GigaByte, systemFree: 1 * format.GigaByte, gpus: 1, numGPU: -1, retry: true, wantFree: 800 * format.MegaByte, wantCtx: 4096},
-		{name: "other apps with room for the minimum", total: 8, free: 2 * format.GigaByte, reported: 8 * format.GigaByte, gpus: 1, numGPU: -1, wantFit: true, wantFree: 2 * format.GigaByte, wantCtx: 4096},
-		{name: "other apps without room for the minimum", total: 8, free: 1 * format.GigaByte, reported: 8 * format.GigaByte, gpus: 1, numGPU: -1, wantCtx: 4096},
+		{name: "beside embedding model", loaded: embedding, total: 8, free: 1 * format.GigaByte, gpus: 1, numGPU: -1, wantFit: true},
+		{name: "shared memory with free ram", total: 8, free: 8 * format.GigaByte, systemFree: 1 * format.GigaByte, gpus: 1, numGPU: -1, wantFit: true, wantFree: 800 * format.MegaByte},
+		{name: "shared memory leaves headroom after the reservation", total: 122, free: 115 * format.GibiByte, systemFree: 115 * format.GibiByte, overhead: 44 * format.GibiByte, gpus: 1, numGPU: -1, wantFit: true, wantFree: 71 * format.GibiByte * 80 / 100},
+		{name: "shared memory without free ram", total: 8, free: 8 * format.GigaByte, systemFree: 50 * format.MegaByte, gpus: 1, numGPU: -1, wantFree: 40 * format.MegaByte},
+		{name: "retry keeps shared memory limit", total: 8, free: 8 * format.GigaByte, systemFree: 1 * format.GigaByte, gpus: 1, numGPU: -1, retry: true, wantFree: 800 * format.MegaByte},
+		{name: "other apps with room for the minimum", total: 8, free: 2 * format.GigaByte, reported: 8 * format.GigaByte, gpus: 1, numGPU: -1, wantFit: true, wantFree: 2 * format.GigaByte},
+		{name: "other apps without room for the minimum", total: 8, free: 1 * format.GigaByte, reported: 8 * format.GigaByte, gpus: 1, numGPU: -1},
 	}
 
 	for _, tt := range tests {
@@ -306,7 +343,8 @@ func TestSchedFitsAutomaticContext(t *testing.T) {
 				return &mockLlm{}, nil
 			}
 			req := newScenarioRequestWithContext(t, t.Context(), "new", 0, nil, nil, 131072).req // 2 GiB of cache at the full context
-			req.opts.NumCtx, req.opts.NumGPU, req.numCtxAuto = 8192, tt.numGPU, !tt.explicit
+			requestedCtx := cmp.Or(tt.fixedCtx, defaultNumCtx)
+			req.opts.NumCtx, req.opts.NumGPU, req.numCtxAuto = requestedCtx, tt.numGPU, tt.fixedCtx == 0
 			req.oomRetryAttempted = tt.retry
 
 			require.Equal(t, tt.wantEvict, s.load(req, systemInfo, gpus, tt.loaded != nil))
@@ -315,7 +353,7 @@ func TestSchedFitsAutomaticContext(t *testing.T) {
 				require.Equal(t, tt.free, gpu.FreeMemory, "discovered memory should be unchanged")
 			}
 			if !tt.wantEvict {
-				require.Equal(t, tt.wantCtx, numCtx)
+				require.Equal(t, requestedCtx, numCtx)
 			}
 		})
 	}
@@ -1241,67 +1279,35 @@ func TestSchedNeedsReloadForAutomaticContext(t *testing.T) {
 		Options: &explicit, llama: &mockLlm{}, contextShift: true, trainContext: 131072,
 	}, m)
 	req := &LlmRequest{model: m, opts: auto, numCtxAuto: true}
-	// The placeholder for Auto matches the previous explicit 4k request.
+	// The minimum for Auto matches the previous explicit 4k request.
 	require.True(t, runner.needsReload(t.Context(), req))
 	runner.numCtxAuto = true
 	require.False(t, runner.needsReload(t.Context(), req))
 }
 
-func TestSchedNeedsReloadIgnoresAutomaticNumCtxClamp(t *testing.T) {
-	ctx, done := context.WithTimeout(t.Context(), 100*time.Millisecond)
-	defer done()
-
-	llm := &mockLlm{vramByGPU: map[ml.DeviceID]uint64{}}
+func TestSchedNeedsReloadUsesEffectiveAutomaticContext(t *testing.T) {
+	m := &Model{ModelPath: "model.gguf"}
 	opts := api.DefaultOptions()
-	opts.NumCtx = 131072
-	model := &Model{}
-	runner := &runnerRef{
-		Options:     &opts,
-		llama:       llm,
-		numParallel: 1,
-		numCtxAuto:  true,
-	}
-	runner.model.Store(model)
-	req := &LlmRequest{
-		model:      model,
-		opts:       api.DefaultOptions(),
-		numCtxAuto: true,
-	}
-	req.opts.NumCtx = 262144
+	req := &LlmRequest{model: m, opts: opts, numCtxAuto: true}
+	req.opts.NumCtx = 16384
+	runner := withModel(&runnerRef{
+		Options: &opts, llama: &mockLlm{}, numCtxAuto: true, contextShift: true,
+	}, m)
 
-	require.False(t, runner.needsReload(ctx, req))
-
+	// Auto can reuse a larger window. An explicit size must match.
+	opts.NumCtx = 32768
+	require.False(t, runner.needsReload(t.Context(), req))
 	req.numCtxAuto = false
-	require.True(t, runner.needsReload(ctx, req))
-}
+	require.True(t, runner.needsReload(t.Context(), req))
 
-func TestSchedNeedsReloadUsesEffectiveAutomaticContextShift(t *testing.T) {
-	ctx, done := context.WithTimeout(t.Context(), 100*time.Millisecond)
-	defer done()
-
-	llm := &mockLlm{vramByGPU: map[ml.DeviceID]uint64{}}
-	opts := api.DefaultOptions()
-	opts.NumCtx = 128
-	model := &Model{ModelPath: "model.gguf"}
-	runner := &runnerRef{
-		Options:      &opts,
-		llama:        llm,
-		numParallel:  1,
-		numCtxAuto:   true,
-		contextShift: true,
-	}
-	runner.model.Store(model)
-	req := &LlmRequest{
-		model:      model,
-		opts:       api.DefaultOptions(),
-		numCtxAuto: true,
-	}
-	req.opts.NumCtx = 262144
-
-	require.False(t, runner.needsReload(ctx, req))
-
+	// Reloading a short-context model cannot increase its trained limit.
+	req.numCtxAuto = true
+	runner.trainContext = 8192
+	opts.NumCtx = 8192
+	require.False(t, runner.needsReload(t.Context(), req))
 	req.numCtxAuto = false
-	require.True(t, runner.needsReload(ctx, req))
+	req.opts.NumCtx = 4096
+	require.True(t, runner.needsReload(t.Context(), req))
 }
 
 func TestSchedNeedsReloadUsesEffectiveExplicitContext(t *testing.T) {
@@ -2269,7 +2275,7 @@ func TestSchedFirstLoadOOMReducesAutomaticContextAndRetries(t *testing.T) {
 	s := InitScheduler(ctx)
 	s.waitForRecovery = 10 * time.Millisecond
 	s.getGpuFn = func(ctx context.Context, runners []ml.FilteredRunnerDiscovery) []ml.DeviceInfo {
-		// The unused 24 GiB card must not raise the pinned card's minimum.
+		// The tool minimum applies even when pinned to the smaller GPU.
 		return []ml.DeviceInfo{
 			{DeviceID: ml.DeviceID{Library: "CUDA", ID: "0"}, TotalMemory: 8 << 30, FreeMemory: 8 << 30},
 			{DeviceID: ml.DeviceID{Library: "CUDA", ID: "1"}, TotalMemory: 24 << 30, FreeMemory: 24 << 30},
@@ -2287,9 +2293,9 @@ func TestSchedFirstLoadOOMReducesAutomaticContextAndRetries(t *testing.T) {
 		return &mockLlm{modelPath: model, vramSize: 1 * format.GigaByte, contextLength: opts.NumCtx}, nil
 	}
 
-	scenario := newScenarioRequestWithContext(t, ctx, "first-load-crashing-model", 1*format.GigaByte, nil, nil, 16384)
+	scenario := newScenarioRequestWithContext(t, ctx, "first-load-crashing-model", 1*format.GigaByte, nil, nil, 131072)
 	scenario.req.opts.MainGPU = testIntPtr(0)
-	scenario.req.opts.NumCtx = defaultNumCtx
+	scenario.req.opts.NumCtx = 16384
 	scenario.req.numCtxAuto = true
 
 	s.pendingReqCh <- scenario.req
@@ -2297,8 +2303,8 @@ func TestSchedFirstLoadOOMReducesAutomaticContextAndRetries(t *testing.T) {
 
 	select {
 	case runner := <-scenario.req.successCh:
-		require.Equal(t, 4096, runner.Options.NumCtx)
-		require.Equal(t, []int{4096, 4096}, seenNumCtx)
+		require.Equal(t, 16384, runner.Options.NumCtx)
+		require.Equal(t, []int{16384, 16384}, seenNumCtx)
 	case err := <-scenario.req.errCh:
 		t.Fatalf("expected retry success, got error %v", err)
 	case <-ctx.Done():

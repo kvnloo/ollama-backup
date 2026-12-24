@@ -4,7 +4,9 @@ title: Context length
 
 Context length is the maximum number of tokens that the model has access to in memory.
 
-By default, Ollama uses the largest context length that fits in GPU memory, up to the model's maximum. The minimum is 32k tokens if the GPUs selected for the model have at least 24 GiB combined after reservations, and 4k tokens otherwise. If that doesn't fit, part of the model runs on the CPU.
+By default, Ollama uses the largest context length that fits in GPU memory, up to the model's maximum. The minimum is 16k tokens when the request includes tools and 4k otherwise. If the minimum doesn't fit, part of the model may run on the CPU.
+
+Adding tools to a chat may cause Ollama to reload the model with a larger context. Later requests can reuse that larger context even without tools.
 
 To see the context length a loaded model is using, run `ollama ps`:
 
