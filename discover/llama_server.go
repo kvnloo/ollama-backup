@@ -336,6 +336,10 @@ func parseLlamaServerDevicesWithNative(output, nativeOutput string, libDirs []st
 			if nativeDevice.DeviceID != "" {
 				dev.PCIID = nativeDevice.DeviceID
 			}
+			if used := nativeDevice.UsedMemory; used > 0 {
+				dev.BackendFreeMemory = dev.FreeMemory
+				dev.FreeMemory -= min(used, dev.FreeMemory)
+			}
 			if nativeDevice.IntegratedKnown {
 				dev.Integrated = nativeDevice.Integrated
 			} else {

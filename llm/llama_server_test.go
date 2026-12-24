@@ -2634,6 +2634,16 @@ func TestMMProjFitTargetExtraEnvs(t *testing.T) {
 		launch.projectors = nil
 		assertFitTarget(t, launch.extraEnvsForStart(), defaultFitTargetMiB+4096)
 	})
+	t.Run("adds memory the backend leaves out when fitting the context", func(t *testing.T) {
+		launch := newLaunch(nil)
+		launch.projectors = nil
+		launch.config.FitContext = true
+		launch.gpus = []ml.DeviceInfo{
+			{DeviceID: ml.DeviceID{Library: "CUDA"}, FreeMemory: 20 << 30, BackendFreeMemory: 24 << 30},
+			{DeviceID: ml.DeviceID{Library: "CUDA", ID: "1"}, FreeMemory: 24 << 30},
+		}
+		assertFitTarget(t, launch.extraEnvsForStart(), defaultFitTargetMiB+4096)
+	})
 	t.Run("leaves room for a small draft model in the default target", func(t *testing.T) {
 		launch := newLaunch(nil)
 		launch.config.DraftModelPath = filepath.Join(t.TempDir(), "draft.gguf")

@@ -35,6 +35,7 @@ type nativeProbeDevice struct {
 	IntegratedKnown     bool   `json:"integrated_known"`
 	TotalMemory         uint64 `json:"total_memory,omitempty"`
 	FreeMemory          uint64 `json:"free_memory,omitempty"`
+	UsedMemory          uint64 `json:"used_memory,omitempty"` // by all processes, if FreeMemory leaves them out
 	ComputeMajor        int    `json:"compute_major,omitempty"`
 	ComputeMinor        int    `json:"compute_minor,omitempty"`
 	CUDADriverMajor     int    `json:"cuda_driver_major,omitempty"`

@@ -282,6 +282,11 @@ func GPUDevices(ctx context.Context, runners []ml.FilteredRunnerDiscovery) []ml.
 			return allDone
 		}
 
+		// On Windows, runners don't see the memory other processes use.
+		if runtime.GOOS == "windows" {
+			runners = nil
+		}
+
 		// First try to use existing runners to refresh VRAM since they're already
 		// active on GPU(s)
 		for _, runner := range runners {
@@ -351,6 +356,7 @@ func GPUDevices(ctx context.Context, runners []ml.FilteredRunnerDiscovery) []ml.
 						if sameRefreshDevice(u, devices[i]) {
 							updated[i] = true
 							devices[i].FreeMemory = u.FreeMemory
+							devices[i].BackendFreeMemory = u.BackendFreeMemory
 							break
 						}
 					}

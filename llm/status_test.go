@@ -82,6 +82,7 @@ func TestIsOutOfMemoryMessage(t *testing.T) {
 		{"failed to allocate context", true},
 		{"ggml_backend_sched_alloc_splits: failed to reserve graph buffers", true},
 		{"failed to reserve graph for quantization check", true},
+		{"CUDA error: shared object initialization failed", true},
 		{"failed to reserve table", false},
 		{"model loaded successfully", false},
 	}

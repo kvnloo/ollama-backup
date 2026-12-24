@@ -882,7 +882,7 @@ func (launch llamaServerLaunchConfig) extraEnvsForStart() map[string]string {
 		pad = defaultFitTargetMiB
 	}
 	if launch.config.FitContext {
-		pad += launch.metalUnavailableMiB()
+		pad += launch.hiddenMiB()
 	}
 	pad -= launch.smallDraftMiB()
 	if pad == defaultFitTargetMiB {
@@ -912,15 +912,20 @@ func (launch llamaServerLaunchConfig) extraEnvsForStart() map[string]string {
 	return envs
 }
 
-// metalUnavailableMiB returns the memory other models and apps use. Metal only
-// reports a process's own memory, so llama-server can't see it.
-func (launch llamaServerLaunchConfig) metalUnavailableMiB() uint64 {
+// hiddenMiB returns memory in use that llama-server sees as free. Metal only
+// reports a process's own memory.
+func (launch llamaServerLaunchConfig) hiddenMiB() uint64 {
+	var hidden uint64
 	for _, gpu := range launch.gpus {
-		if gpu.Library == "Metal" && gpu.TotalMemory > gpu.FreeMemory {
-			return (gpu.TotalMemory - gpu.FreeMemory) / bytesPerMiB
+		reported := gpu.BackendFreeMemory
+		if gpu.Library == "Metal" {
+			reported = gpu.TotalMemory
+		}
+		if reported > gpu.FreeMemory {
+			hidden = max(hidden, reported-gpu.FreeMemory)
 		}
 	}
-	return 0
+	return hidden / bytesPerMiB
 }
 
 // smallDraftMiB returns the size of a separate draft model that fits in the

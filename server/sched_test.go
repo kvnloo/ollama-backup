@@ -231,11 +231,13 @@ func TestSchedFitsAutomaticContext(t *testing.T) {
 		total      uint64 // GiB per GPU
 		free       uint64
 		systemFree uint64 // set for GPUs that share memory with the CPU
+		reported   uint64 // set when the backend leaves out other processes
 		gpus       int
 		explicit   bool
 		numGPU     int
 		wantEvict  bool
 		wantFit    bool
+		wantFree   uint64
 		wantCtx    int // the minimum when wantFit is set
 	}{
 		{name: "small gpu", total: 8, free: 8 * format.GigaByte, gpus: 1, numGPU: -1, wantFit: true, wantCtx: 4096},
@@ -248,8 +250,10 @@ func TestSchedFitsAutomaticContext(t *testing.T) {
 		{name: "beside chat model with room for full context", loaded: chat, total: 8, free: 4 * format.GigaByte, gpus: 1, numGPU: -1, wantFit: true, wantCtx: 4096},
 		{name: "beside chat model without room for full context", loaded: chat, total: 8, free: 1 * format.GigaByte, gpus: 1, numGPU: -1, wantEvict: true},
 		{name: "beside embedding model", loaded: embedding, total: 8, free: 1 * format.GigaByte, gpus: 1, numGPU: -1, wantFit: true, wantCtx: 4096},
-		{name: "shared memory with free ram", total: 8, free: 8 * format.GigaByte, systemFree: 1 * format.GigaByte, gpus: 1, numGPU: -1, wantFit: true, wantCtx: 4096},
+		{name: "shared memory with free ram", total: 8, free: 8 * format.GigaByte, systemFree: 1 * format.GigaByte, gpus: 1, numGPU: -1, wantFit: true, wantFree: 800 * format.MegaByte, wantCtx: 4096},
 		{name: "shared memory without free ram", total: 8, free: 8 * format.GigaByte, systemFree: 50 * format.MegaByte, gpus: 1, numGPU: -1, wantCtx: 4096},
+		{name: "other apps with room for the minimum", total: 8, free: 2 * format.GigaByte, reported: 8 * format.GigaByte, gpus: 1, numGPU: -1, wantFit: true, wantFree: 2 * format.GigaByte, wantCtx: 4096},
+		{name: "other apps without room for the minimum", total: 8, free: 1 * format.GigaByte, reported: 8 * format.GigaByte, gpus: 1, numGPU: -1, wantCtx: 4096},
 	}
 
 	for _, tt := range tests {
@@ -265,6 +269,8 @@ func TestSchedFitsAutomaticContext(t *testing.T) {
 					TotalMemory: tt.total * format.GibiByte,
 					FreeMemory:  tt.free,
 					Integrated:  tt.systemFree > 0,
+
+					BackendFreeMemory: tt.reported,
 				})
 			}
 			systemInfo := ml.SystemInfo{FreeMemory: tt.systemFree}
@@ -272,8 +278,9 @@ func TestSchedFitsAutomaticContext(t *testing.T) {
 			var numCtx int
 			s.newServerFn = func(_ ml.SystemInfo, gpus []ml.DeviceInfo, _ string, _ *gguf.Model, _, _ []string, opts api.Options, _ int, config llm.LlamaServerConfig) (llm.LlamaServer, error) {
 				fit, numCtx = config.FitContext, opts.NumCtx
-				if config.FitContext && tt.systemFree > 0 {
-					require.Equal(t, tt.systemFree, gpus[0].FreeMemory)
+				if tt.wantFree > 0 {
+					require.Equal(t, tt.wantFree, gpus[0].FreeMemory)
+					require.Equal(t, uint64(8*format.GigaByte), gpus[0].BackendFreeMemory)
 				}
 				return &mockLlm{}, nil
 			}
@@ -2590,4 +2597,32 @@ func TestSchedulerTracksMultipleLoadedRunners(t *testing.T) {
 
 	expectedFree := uint64(24*format.GigaByte) - uint64(8*format.GigaByte) - uint64(4*format.GigaByte)
 	require.Equal(t, expectedFree, gpus[0].FreeMemory)
+}
+
+func TestLimitFit(t *testing.T) {
+	const gib = format.GibiByte
+	gpu := func(free, reported uint64) ml.DeviceInfo {
+		return ml.DeviceInfo{DeviceID: ml.DeviceID{Library: "CUDA"}, FreeMemory: free * gib, BackendFreeMemory: reported * gib}
+	}
+
+	tests := []struct {
+		name                         string
+		gpus                         []ml.DeviceInfo
+		predicted, available, commit uint64
+		want                         []ml.DeviceInfo
+		wantFit                      bool
+	}{
+		{name: "nothing to limit", gpus: []ml.DeviceInfo{gpu(30, 0)}, predicted: 40, available: 30, want: []ml.DeviceInfo{gpu(30, 0)}, wantFit: true},
+		{name: "plenty to allocate", gpus: []ml.DeviceInfo{gpu(30, 0)}, predicted: 40, available: 30, commit: 60, want: []ml.DeviceInfo{gpu(30, 0)}, wantFit: true},
+		{name: "little to allocate", gpus: []ml.DeviceInfo{gpu(30, 0)}, predicted: 17, available: 30, commit: 25, want: []ml.DeviceInfo{gpu(20, 30)}, wantFit: true},
+		{name: "minimum doesn't fit", gpus: []ml.DeviceInfo{gpu(30, 0)}, predicted: 21, available: 30, commit: 25, want: []ml.DeviceInfo{gpu(30, 0)}},
+		{name: "two gpus", gpus: []ml.DeviceInfo{gpu(24, 0), gpu(20, 24)}, predicted: 17, available: 44, commit: 50, want: []ml.DeviceInfo{gpu(22, 24), gpu(18, 24)}, wantFit: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, fit := limitFit(tt.gpus, tt.predicted*gib, tt.available*gib, tt.commit*gib, false)
+			require.Equal(t, tt.wantFit, fit)
+			require.Equal(t, tt.want, got)
+		})
+	}
 }

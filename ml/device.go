@@ -52,6 +52,10 @@ type DeviceInfo struct {
 	// FreeMemory is the amount of memory currently available on the device for loading models
 	FreeMemory uint64 `json:"free_memory,omitempty"`
 
+	// BackendFreeMemory is what the backend reports as free when that's more
+	// than FreeMemory, because it leaves out what other processes use.
+	BackendFreeMemory uint64 `json:"backend_free_memory,omitempty"`
+
 	// ComputeMajor is the major version of capabilities of the device
 	// if unsupported by the backend, -1 will be returned
 	ComputeMajor int

@@ -411,6 +411,24 @@ Available devices:
 		}
 	})
 
+	t.Run("subtracts memory other processes use", func(t *testing.T) {
+		output := `Available devices:
+  CUDA0: NVIDIA GeForce RTX 5090 (32606 MiB, 30991 MiB free)
+`
+		native := nativeProbeDevice{Library: "CUDA", IndexMatchesBackend: true, TotalMemory: 32606 << 20}
+		for _, tt := range []struct{ used, free, reported uint64 }{
+			{used: 8192 << 20, free: 22799 << 20, reported: 30991 << 20},
+			{used: 32000 << 20, reported: 30991 << 20},
+			{free: 30991 << 20},
+		} {
+			native.UsedMemory = tt.used
+			got := parseLlamaServerDevicesWithNative(output, "", []string{"/lib/ollama", "/lib/ollama/cuda_v13"}, []nativeProbeDevice{native})
+			if len(got) != 1 || got[0].FreeMemory != tt.free || got[0].BackendFreeMemory != tt.reported {
+				t.Fatalf("used %d: got %+v, want free %d and reported %d", tt.used, got, tt.free, tt.reported)
+			}
+		}
+	})
+
 	t.Run("native probe uma lines do not key into llama-server device order", func(t *testing.T) {
 		// llama-server enumerates [Intel iGPU, NVIDIA dGPU]; the native probe
 		// enumerates the same devices in the opposite order. Its ggml_vulkan

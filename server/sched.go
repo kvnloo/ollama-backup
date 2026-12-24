@@ -664,15 +664,13 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 					"system_limited", systemLimited)
 			}
 
-			// A GPU that shares memory with the CPU can report memory other apps
-			// are using. Grow the context only into what is actually free.
-			if fitContext && systemLimited && len(loadGpus) == 1 {
-				if predictedForLoad > availableForBatch*80/100 {
-					fitContext = false
-				} else {
-					loadGpus = []ml.DeviceInfo{loadGpus[0]}
-					loadGpus[0].FreeMemory = availableForBatch
+			if fitContext {
+				var commit uint64
+				if runtime.GOOS == "windows" {
+					// Windows counts GPU memory against RAM plus the page file.
+					commit = systemInfo.FreeSwap
 				}
+				loadGpus, fitContext = limitFit(loadGpus, predictedForLoad, availableForBatch, commit, systemLimited)
 			}
 
 			launchOpts = s.applyLlamaServerMmapDefaults(req, launchOpts, systemInfo, loadGpus, f, numParallel)
@@ -863,6 +861,49 @@ iGPUScan:
 func (req *LlmRequest) canFitContext(f *gguf.Model) bool {
 	return req.numCtxAuto && !req.oomRetryAttempted &&
 		!explicitPartialGPUOffload(req.opts, f) && req.opts.NumCtx < modelTrainContext(f)
+}
+
+// limitFit keeps an automatic context out of memory that other apps use but
+// llama-server sees as free: on GPUs that share it with the CPU, and on
+// Windows. It returns false if the minimum context already needs most of
+// what's free, because fitting would then move layers to the CPU. commit is what
+// the system can still allocate, or 0 if that doesn't limit GPU memory.
+func limitFit(gpus []ml.DeviceInfo, predicted, available, commit uint64, systemLimited bool) ([]ml.DeviceInfo, bool) {
+	var free uint64
+	var hidden bool
+	for _, gpu := range gpus {
+		free += gpu.FreeMemory
+		hidden = hidden || gpu.BackendFreeMemory > gpu.FreeMemory
+	}
+
+	limit := available - min(available, format.GibiByte) // llama-server leaves 1 GiB free
+	lower := len(gpus) == 1 && (systemLimited || gpus[0].Integrated && gpus[0].Library != "Metal")
+	if lower {
+		limit = available * 80 / 100
+		if gpus[0].Library != "Metal" {
+			available = limit // the CPU side of the model needs some too
+		}
+	}
+	if commit > 0 && commit*80/100 < available {
+		available, lower = commit*80/100, true
+		limit = min(limit, available)
+	}
+
+	if !hidden && !lower {
+		return gpus, true
+	}
+	if predicted > limit {
+		return gpus, false
+	}
+	if lower && available < free {
+		cut := (free - available) / uint64(len(gpus))
+		gpus = slices.Clone(gpus)
+		for i := range gpus {
+			gpus[i].BackendFreeMemory = max(gpus[i].BackendFreeMemory, gpus[i].FreeMemory)
+			gpus[i].FreeMemory -= min(cut, gpus[i].FreeMemory)
+		}
+	}
+	return gpus, true
 }
 
 // chatModelLoadedLocked ignores embedding models: they are small, and
