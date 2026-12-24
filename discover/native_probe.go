@@ -64,7 +64,7 @@ func (d nativeProbeDevice) adapterMemoryUsed(adapters []adapterMemory) uint64 {
 		if d.DeviceID != "" && strings.EqualFold(d.DeviceID, a.pciID) {
 			return a.used
 		}
-		if d.Description == a.description {
+		if (d.DeviceID == "" || a.pciID == "") && d.Description != "" && d.Description == a.description {
 			fallback = max(fallback, a.used)
 		}
 	}

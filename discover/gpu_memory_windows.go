@@ -3,16 +3,12 @@ package discover
 import (
 	"fmt"
 	"strings"
-	"syscall"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
 )
 
 var (
-	createDXGIFactory1 = windows.NewLazySystemDLL("dxgi.dll").NewProc("CreateDXGIFactory1")
-	iidIDXGIFactory1   = windows.GUID{Data1: 0x770aae78, Data2: 0xf26f, Data3: 0x4dba, Data4: [8]byte{0xa8, 0x29, 0x25, 0x3c, 0x83, 0xd1, 0xb3, 0x87}}
-
 	gdi32                     = windows.NewLazySystemDLL("gdi32.dll")
 	d3dkmtOpenAdapterFromLUID = gdi32.NewProc("D3DKMTOpenAdapterFromLuid")
 	d3dkmtQueryAdapterInfo    = gdi32.NewProc("D3DKMTQueryAdapterInfo")
@@ -29,87 +25,57 @@ var (
 const (
 	pdhFmtLarge = 0x400
 	pdhMoreData = 0x800007d2
-
-	// vtable positions
-	comRelease              = 2
-	dxgiFactoryEnumAdapters = 7
-	dxgiAdapterGetDesc      = 8
 )
 
-type comObject struct{ vtable *[16]uintptr }
-
-//go:uintptrescapes
-func (o *comObject) call(method int, args ...uintptr) uintptr {
-	ret, _, _ := syscall.SyscallN(o.vtable[method], append([]uintptr{uintptr(unsafe.Pointer(o))}, args...)...)
-	return ret
-}
-
-type dxgiAdapterDesc struct {
-	description                                   [128]uint16
-	vendorID, deviceID, subSysID, revision        uint32
-	dedicatedVideo, dedicatedSystem, sharedSystem uintptr
-	luidLow, luidHigh                             uint32
-}
-
-// pciID maps a DXGI adapter LUID to the PCI address used by the GPU backends.
-func (d *dxgiAdapterDesc) pciID() string {
-	if d3dkmtOpenAdapterFromLUID.Find() != nil || d3dkmtQueryAdapterInfo.Find() != nil || d3dkmtCloseAdapter.Find() != nil {
-		return ""
-	}
-	open := struct{ luidLow, luidHigh, handle uint32 }{luidLow: d.luidLow, luidHigh: d.luidHigh}
-	if ret, _, _ := d3dkmtOpenAdapterFromLUID.Call(uintptr(unsafe.Pointer(&open))); ret != 0 {
-		return ""
-	}
-	defer d3dkmtCloseAdapter.Call(uintptr(unsafe.Pointer(&open.handle)))
-
-	const kmtqaiTypeAdapterAddress = 6
-	var address struct{ bus, device, function uint32 }
-	query := struct {
-		handle, kind uint32
-		data         unsafe.Pointer
-		size         uint32
-	}{open.handle, kmtqaiTypeAdapterAddress, unsafe.Pointer(&address), uint32(unsafe.Sizeof(address))}
-	if ret, _, _ := d3dkmtQueryAdapterInfo.Call(uintptr(unsafe.Pointer(&query))); ret != 0 {
-		return ""
-	}
-	return fmt.Sprintf("0000:%02x:%02x.%x", address.bus, address.device, address.function)
-}
-
-// gpuMemoryUsedWindows returns the dedicated memory all processes use on each
-// GPU. The GPU libraries only count their own process on Windows.
+// The counter names already contain the adapter LUID. Query the same adapter
+// for its PCI address and fallback display name.
 func gpuMemoryUsedWindows() ([]adapterMemory, error) {
 	byLUID, err := gpuAdapterMemoryWindows()
 	if err != nil {
 		return nil, err
 	}
-	if err := createDXGIFactory1.Find(); err != nil {
-		return nil, err
+	for _, proc := range []*windows.LazyProc{d3dkmtOpenAdapterFromLUID, d3dkmtQueryAdapterInfo, d3dkmtCloseAdapter} {
+		if err := proc.Find(); err != nil {
+			return nil, err
+		}
 	}
-	var factory *comObject
-	if ret, _, _ := createDXGIFactory1.Call(uintptr(unsafe.Pointer(&iidIDXGIFactory1)), uintptr(unsafe.Pointer(&factory))); ret != 0 {
-		return nil, fmt.Errorf("CreateDXGIFactory1 failed: %#x", ret)
-	}
-	defer factory.call(comRelease)
 
 	var used []adapterMemory
-	for i := uintptr(0); ; i++ {
-		var adapter *comObject
-		if factory.call(dxgiFactoryEnumAdapters, i, uintptr(unsafe.Pointer(&adapter))) != 0 {
-			return used, nil
+	for luid, bytes := range byLUID {
+		var open struct{ low, high, handle uint32 }
+		if _, err := fmt.Sscanf(luid, "luid_0x%x_0x%x", &open.high, &open.low); err != nil {
+			continue
 		}
-		var desc dxgiAdapterDesc
-		if adapter.call(dxgiAdapterGetDesc, uintptr(unsafe.Pointer(&desc))) == 0 {
-			luid := fmt.Sprintf("luid_0x%08x_0x%08x", desc.luidHigh, desc.luidLow)
-			if bytes, ok := byLUID[luid]; ok {
-				used = append(used, adapterMemory{
-					pciID:       desc.pciID(),
-					description: windows.UTF16ToString(desc.description[:]),
-					used:        bytes,
-				})
-			}
+		if ret, _, _ := d3dkmtOpenAdapterFromLUID.Call(uintptr(unsafe.Pointer(&open))); ret != 0 {
+			continue
 		}
-		adapter.call(comRelease)
+		adapter := adapterMemory{used: bytes}
+		const (
+			kmtqaiTypeAdapterAddress      = 6
+			kmtqaiTypeAdapterRegistryInfo = 8
+		)
+		var addr struct{ bus, device, function uint32 }
+		if queryAdapter(open.handle, kmtqaiTypeAdapterAddress, unsafe.Pointer(&addr), unsafe.Sizeof(addr)) {
+			adapter.pciID = fmt.Sprintf("0000:%02x:%02x.%x", addr.bus, addr.device, addr.function)
+		}
+		var info [4][windows.MAX_PATH]uint16 // adapter, BIOS, DAC and chip
+		if queryAdapter(open.handle, kmtqaiTypeAdapterRegistryInfo, unsafe.Pointer(&info), unsafe.Sizeof(info)) {
+			adapter.description = windows.UTF16ToString(info[0][:])
+		}
+		d3dkmtCloseAdapter.Call(uintptr(unsafe.Pointer(&open.handle)))
+		used = append(used, adapter)
 	}
+	return used, nil
+}
+
+func queryAdapter(handle, kind uint32, data unsafe.Pointer, size uintptr) bool {
+	query := struct {
+		handle, kind uint32
+		data         unsafe.Pointer
+		size         uint32
+	}{handle, kind, data, uint32(size)}
+	ret, _, _ := d3dkmtQueryAdapterInfo.Call(uintptr(unsafe.Pointer(&query)))
+	return ret == 0
 }
 
 // gpuAdapterMemoryWindows reads the counter Task Manager shows as dedicated GPU

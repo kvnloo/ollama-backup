@@ -21,6 +21,7 @@ func TestAdapterMemoryUsed(t *testing.T) {
 	}{
 		{"busy card", nativeProbeDevice{Description: name, DeviceID: "0000:01:00.0"}, 8 << 30},
 		{"idle identical card", nativeProbeDevice{Description: name, DeviceID: "0000:0A:00.0"}, 0},
+		{"missing counter for identical card", nativeProbeDevice{Description: name, DeviceID: "0000:03:00.0"}, 0},
 		{"no PCI address", nativeProbeDevice{Description: name}, 8 << 30},
 		{"no adapter address", nativeProbeDevice{Description: "other GPU", DeviceID: "0000:03:00.0"}, 12 << 30},
 		{"integrated", nativeProbeDevice{Description: name, DeviceID: "0000:01:00.0", Integrated: true}, 0},
