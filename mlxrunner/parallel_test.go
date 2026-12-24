@@ -46,7 +46,7 @@ func TestReportedContextLength(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c := Client{softContextLength: 16 * kib, numCtxAuto: !tc.explicit, cacheBudget: tc.budget}
-			if got := c.reportedContextLength(tc.trained, tc.fullContextBytes); got != tc.want {
+			if got := c.reportedContextLength(tc.trained, tc.fullContextBytes, 1); got != tc.want {
 				t.Fatalf("got %d, want %d", got, tc.want)
 			}
 		})

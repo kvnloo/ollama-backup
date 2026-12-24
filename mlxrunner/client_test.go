@@ -27,6 +27,30 @@ import (
 	"github.com/ollama/ollama/types/model"
 )
 
+func TestClientPingUsesRunnerParallelism(t *testing.T) {
+	t.Setenv("OLLAMA_NUM_PARALLEL", "0")
+	// Metal selected two slots. Each needs 16 GiB at the 256k projection.
+	runner := Runner{contextLength: 1 << 20, fullContextBytes: 16 << 30, parallel: 2}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if err := json.NewEncoder(w).Encode(runner.status(0)); err != nil {
+			t.Error(err)
+		}
+	}))
+	defer srv.Close()
+	client := &Client{
+		port:        srv.Listener.Addr().(*net.TCPAddr).Port,
+		client:      srv.Client(),
+		numCtxAuto:  true,
+		cacheBudget: 32 << 30,
+	}
+	if err := client.Ping(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := client.ContextLength(), 256<<10; got != want {
+		t.Fatalf("context per slot = %d, want %d", got, want)
+	}
+}
+
 func TestClientCompletionTerminalRecord(t *testing.T) {
 	for _, tc := range []struct {
 		name             string

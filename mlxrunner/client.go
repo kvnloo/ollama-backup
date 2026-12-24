@@ -345,7 +345,7 @@ func (c *Client) ContextLength() int {
 
 // reportedContextLength returns the configured context, or when automatic the
 // largest one whose caches fit in memory. Requests may still go past it.
-func (c *Client) reportedContextLength(trained int, fullContextBytes int64) int {
+func (c *Client) reportedContextLength(trained int, fullContextBytes int64, parallel int) int {
 	length := c.softContextLength
 	if trained == 0 {
 		return length
@@ -356,7 +356,7 @@ func (c *Client) reportedContextLength(trained int, fullContextBytes int64) int 
 		}
 		// Caches grow linearly up to the projected length.
 		bytesPerToken := float64(fullContextBytes) / float64(parallelContextLength(trained, 0))
-		budget := float64(c.cacheBudget) / float64(max(1, envconfig.NumParallel()))
+		budget := float64(c.cacheBudget) / float64(max(1, parallel))
 		length = max(length, int(budget/bytesPerToken))
 	}
 	return min(length, trained)
@@ -643,6 +643,7 @@ type statusResponse struct {
 	Status        int
 	Progress      int
 	ContextLength int
+	Parallel      int // actual slots, including automatic parallelism
 	Memory        uint64
 
 	// FullContextBytes estimates one client's caches at the projected context.
@@ -684,7 +685,7 @@ func (c *Client) Ping(ctx context.Context) error {
 		return err
 	}
 
-	c.contextLength.Store(int64(c.reportedContextLength(status.ContextLength, status.FullContextBytes)))
+	c.contextLength.Store(int64(c.reportedContextLength(status.ContextLength, status.FullContextBytes, status.Parallel)))
 	c.memory.Store(status.Memory)
 	c.embeddingDimensions.Store(status.EmbeddingDimensions)
 
