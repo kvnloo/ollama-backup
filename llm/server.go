@@ -259,6 +259,9 @@ type ChatRequest struct {
 	Think    *api.ThinkValue
 	Shift    bool
 
+	// Omit unfinished calls when generation hits a token limit.
+	DropIncompleteToolCalls bool
+
 	Logprobs    bool
 	TopLogprobs int
 }
