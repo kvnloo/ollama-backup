@@ -275,6 +275,7 @@ func TestSchedFitsAutomaticContext(t *testing.T) {
 		spread     bool
 		fitEnv     string
 		fixedCtx   int
+		numBatch   int
 		retry      bool
 		numGPU     int
 		wantEvict  bool
@@ -300,6 +301,7 @@ func TestSchedFitsAutomaticContext(t *testing.T) {
 		{name: "beside chat model with room for full context", loaded: chat, total: 8, free: 4 * format.GigaByte, gpus: 1, numGPU: -1, wantFit: true},
 		{name: "beside chat model without room for full context", loaded: chat, total: 8, free: 1 * format.GigaByte, gpus: 1, numGPU: -1, wantEvict: true},
 		{name: "beside embedding model", loaded: embedding, total: 8, free: 1 * format.GigaByte, gpus: 1, numGPU: -1, wantFit: true},
+		{name: "explicit logical batch keeps embedding model", loaded: embedding, total: 8, free: 2 << 30, reported: 8 << 30, gpus: 1, numGPU: -1, numBatch: 2048, wantFit: true},
 		{name: "shared memory with free ram", total: 8, free: 8 * format.GigaByte, systemFree: 1 * format.GigaByte, gpus: 1, numGPU: -1, wantFit: true, wantFree: 800 * format.MegaByte},
 		{name: "shared memory leaves headroom after the reservation", total: 122, free: 115 * format.GibiByte, systemFree: 115 * format.GibiByte, overhead: 44 * format.GibiByte, gpus: 1, numGPU: -1, wantFit: true, wantFree: 71 * format.GibiByte * 80 / 100},
 		{name: "shared memory without free ram", total: 8, free: 8 * format.GigaByte, systemFree: 50 * format.MegaByte, gpus: 1, numGPU: -1, wantFree: 40 * format.MegaByte},
@@ -345,6 +347,7 @@ func TestSchedFitsAutomaticContext(t *testing.T) {
 			req := newScenarioRequestWithContext(t, t.Context(), "new", 0, nil, nil, 131072).req // 2 GiB of cache at the full context
 			requestedCtx := cmp.Or(tt.fixedCtx, 4096)
 			req.opts.NumCtx, req.opts.NumGPU, req.numCtxAuto = requestedCtx, tt.numGPU, tt.fixedCtx == 0
+			req.opts.NumBatch, req.numBatchAuto = tt.numBatch, tt.numBatch == 0
 			req.oomRetryAttempted = tt.retry
 
 			require.Equal(t, tt.wantEvict, s.load(req, systemInfo, gpus, tt.loaded != nil))

@@ -205,6 +205,7 @@ func newServerWithMockRunner(t *testing.T, mock *mockRunner) *Server {
 
 func TestScheduleRunnerUsesLoadedContext(t *testing.T) {
 	t.Setenv("OLLAMA_MODELS", t.TempDir())
+	t.Setenv("OLLAMA_CONTEXT_LENGTH", "")
 	createParserModel(t, &Server{}, "fitted", "")
 	s := newServerWithMockRunner(t, &mockRunner{contextLength: 40960})
 
@@ -215,13 +216,27 @@ func TestScheduleRunnerUsesLoadedContext(t *testing.T) {
 		{nil, 40960},
 		{map[string]any{"num_ctx": 8192.0}, 8192},
 	} {
-		_, _, opts, err := s.scheduleRunner(t.Context(), "fitted", "", nil, tt.opts, nil, nil)
+		_, _, opts, err := s.scheduleRunner(t.Context(), "fitted", "", []model.Capability{model.CapabilityCompletion}, tt.opts, nil, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
 		if opts.NumCtx != tt.want {
 			t.Errorf("options %v: NumCtx = %d, want %d", tt.opts, opts.NumCtx, tt.want)
 		}
+	}
+}
+
+func TestScheduleRunnerKeepsEmbeddingContext(t *testing.T) {
+	t.Setenv("OLLAMA_CONTEXT_LENGTH", "")
+	m := &Model{Config: model.ConfigV2{ModelFormat: "gguf", Capabilities: []string{"embedding"}}}
+	s := newServerWithMockRunner(t, &mockRunner{})
+	s.defaultNumCtx = 32768
+	_, _, opts, err := s.scheduleRunnerForModel(t.Context(), m, nil, nil, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if opts.NumCtx != s.defaultNumCtx {
+		t.Fatalf("embedding context = %d, want %d", opts.NumCtx, s.defaultNumCtx)
 	}
 }
 

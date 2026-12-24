@@ -27,6 +27,7 @@ import (
 	"image/png"
 	"io"
 	"log/slog"
+	"maps"
 	"math/rand"
 	"net"
 	"net/http"
@@ -88,38 +89,31 @@ const (
 	bytesPerMiB          = 1 << 20
 
 	// mmprojOffloadHeadroom leaves 1 GiB for backend buffers beyond projector weights.
-	mmprojOffloadHeadroom = 1 << 30
+	mmprojOffloadHeadroom = defaultFitTargetMiB * bytesPerMiB
 )
 
-// LlamaServerBatch resolves the batch size and extra memory allowance used
-// when deciding whether to load a model alongside other models.
-func LlamaServerBatch(f *gguf.Model, opts api.Options, completion bool) (int, uint64) {
-	batch := opts.NumBatch
+// LlamaServerBatch returns the logical batch and any extra memory needed
+// to process the whole prompt in a single physical batch.
+func LlamaServerBatch(f *gguf.Model, opts api.Options) (int, uint64) {
+	if f.KV().Uint("decision.block_count") == 0 {
+		// Generation leaves the physical batch to llama-server, even when
+		// the user sets num_batch.
+		return opts.NumBatch, 0
+	}
+
 	// These decision heads read the whole prompt without a KV cache, so the
 	// physical batch must hold the entire effective context.
-	wholePrompt := f.KV().Uint("decision.block_count") > 0
-	if wholePrompt {
-		batch = opts.NumCtx
-		if trainCtx := int(f.KV().ContextLength()); trainCtx > 0 {
-			batch = min(batch, trainCtx)
-		}
+	batch := opts.NumCtx
+	if trainCtx := int(f.KV().ContextLength()); trainCtx > 0 {
+		batch = min(batch, trainCtx)
 	}
-	if !completion && !wholePrompt {
-		return batch, 0
-	}
-	return batch, LlamaServerBatchMemory(batch)
-}
-
-// LlamaServerBatchMemory is the conservative extra memory allowance for a
-// generation or whole-prompt decision batch above the default batch size.
-func LlamaServerBatchMemory(batch int) uint64 {
 	switch {
 	case batch >= 2048:
-		return 2 << 30
+		return batch, 2 << 30
 	case batch >= 1024:
-		return 768 << 20
+		return batch, 768 << 20
 	default:
-		return 0
+		return batch, 0
 	}
 }
 
@@ -601,9 +595,7 @@ func SetupLlamaServerCommandEnv(cmd *exec.Cmd, exe string, gpuLibs []string, ext
 	cmd.Env = os.Environ()
 
 	envUpdates := make(map[string]string, len(extraEnvs)+2)
-	for k, v := range extraEnvs {
-		envUpdates[k] = v
-	}
+	maps.Copy(envUpdates, extraEnvs)
 
 	libraryPaths := llamaServerLibraryPaths(exe, gpuLibs, envUpdates)
 	pathEnv := llamaServerLibraryPathEnv()
@@ -884,11 +876,7 @@ func shouldDisableMMProjOffload(opts api.Options, gpus []ml.DeviceInfo, modelLay
 }
 
 func (launch llamaServerLaunchConfig) extraEnvsForStart() map[string]string {
-	pad, ok := launch.mmprojFitTargetMiB()
-	if !ok {
-		pad = defaultFitTargetMiB
-	}
-	pad -= launch.smallDraftMiB()
+	pad := defaultFitTargetMiB + launch.mmprojMiB() - launch.smallDraftMiB()
 
 	// A single target is broadcast to every GPU. Supply one per visible
 	// device when reservations differ, including on fixed-context retries.
@@ -919,7 +907,8 @@ func (launch llamaServerLaunchConfig) extraEnvsForStart() map[string]string {
 	for i, mib := range reserved {
 		values[i] = strconv.FormatUint(pad+mib, 10)
 	}
-	envs := cloneStringMap(launch.extraEnvs)
+	envs := make(map[string]string, len(launch.extraEnvs)+1)
+	maps.Copy(envs, launch.extraEnvs)
 	envs[llamaArgFitTargetEnv] = strings.Join(values, ",")
 	return envs
 }
@@ -956,16 +945,14 @@ func (launch llamaServerLaunchConfig) smallDraftMiB() uint64 {
 	return size
 }
 
-func (launch llamaServerLaunchConfig) mmprojFitTargetMiB() (uint64, bool) {
+func (launch llamaServerLaunchConfig) mmprojMiB() uint64 {
 	if len(launch.projectors) == 0 || launch.mmprojMemory == 0 {
-		return 0, false
+		return 0
 	}
 	if disable, _ := launch.mmprojOffloadDisabled(); disable {
-		return 0, false
+		return 0
 	}
-
-	requiredMemory := launch.mmprojMemory + mmprojOffloadHeadroom
-	return (requiredMemory + bytesPerMiB - 1) / bytesPerMiB, true
+	return (launch.mmprojMemory + bytesPerMiB - 1) / bytesPerMiB
 }
 
 // mmprojMemoryRequirement is a stopgap until fit accounts for mmproj memory directly.
@@ -1163,11 +1150,8 @@ func NewLlamaServerRunner(
 	memWriter := &memoryParsingWriter{inner: status}
 
 	mediaMarker := newLlamaServerMediaMarker()
-	extraEnvs := ml.GetDevicesEnv(gpus)
-	serverEnvs := make(map[string]string, len(extraEnvs)+1)
-	for k, v := range extraEnvs {
-		serverEnvs[k] = v
-	}
+	serverEnvs := make(map[string]string)
+	maps.Copy(serverEnvs, ml.GetDevicesEnv(gpus))
 	serverEnvs["LLAMA_MEDIA_MARKER"] = mediaMarker
 
 	launch := llamaServerLaunchConfig{
@@ -1186,7 +1170,7 @@ func NewLlamaServerRunner(
 		config:       config,
 		gpus:         slices.Clone(gpus),
 		gpuLibs:      slices.Clone(gpuLibs),
-		extraEnvs:    cloneStringMap(serverEnvs),
+		extraEnvs:    serverEnvs,
 	}
 
 	s := &llamaServerRunner{
@@ -1216,14 +1200,6 @@ func NewLlamaServerRunner(
 	}
 
 	return s, nil
-}
-
-func cloneStringMap(src map[string]string) map[string]string {
-	dst := make(map[string]string, len(src))
-	for k, v := range src {
-		dst[k] = v
-	}
-	return dst
 }
 
 func legacyEmbeddingsWereRaw(kv *gguf.Metadata) bool {
@@ -3194,25 +3170,20 @@ func (s *llamaServerRunner) MemorySize() (total, vram uint64) {
 	return total, vram
 }
 
-// PredictServerVRAM estimates VRAM usage for a model without spawning llama-server.
-// Uses model file size as a proxy for weights plus a rough KV cache estimate.
-// This is intentionally conservative — it overestimates to avoid VRAM contention.
-func PredictServerVRAM(modelPath string, f *gguf.Model, numCtx int) uint64 {
+// PredictServerVRAM estimates memory at both ends of the context range for
+// device selection and preflight checks. llama-server fits the actual context.
+func PredictServerVRAM(modelPath string, f *gguf.Model, minCtx, maxCtx int) (minVRAM, maxVRAM uint64) {
 	weights := modelFileSize(modelPath, f)
 
-	// KV cache: 2 (K+V) * layers * kv_heads * head_dim * context * 2 bytes (f16)
+	// Estimate the key and value cache per token, assuming f16.
 	layers := f.KV().BlockCount()
-	kvHeads := f.KV().HeadCountKVMin()
-	if kvHeads == 0 {
-		kvHeads = 1
+	kvHeads := max(f.KV().HeadCountKVMin(), 1)
+	var headDim uint64
+	if heads := f.KV().HeadCountMax(); heads > 0 {
+		headDim = f.KV().EmbeddingLength() / heads
 	}
-	headDim := uint64(0)
-	if f.KV().HeadCountMax() > 0 {
-		headDim = f.KV().EmbeddingLength() / f.KV().HeadCountMax()
-	}
-	kvCache := 2 * layers * kvHeads * headDim * uint64(numCtx) * 2
-
-	return weights + kvCache
+	perToken := 2 * layers * kvHeads * headDim * 2
+	return weights + perToken*uint64(minCtx), weights + perToken*uint64(maxCtx)
 }
 
 // memoryParsingWriter wraps an io.Writer and parses llama-server log output

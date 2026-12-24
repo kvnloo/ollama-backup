@@ -2085,18 +2085,17 @@ func TestLlamaServerBatch(t *testing.T) {
 		name                 string
 		headBlocks, trainCtx uint64
 		numCtx, numBatch     int
-		completion           bool
 		wantBatch            int
 		wantMemory           uint64
 	}{
-		{"default generation", 0, 8192, 8192, 512, true, 512, 0},
-		{"medium generation", 0, 8192, 8192, 1024, true, 1024, 768 << 20},
-		{"large generation", 0, 8192, 8192, 2048, true, 2048, 2 << 30},
-		{"other non-completion models", 0, 8192, 8192, 2048, false, 2048, 0},
-		{"decision uses requested context", 4, 32768, 8192, 512, false, 8192, 2 << 30},
-		{"decision caps at trained context", 4, 1024, 8192, 512, false, 1024, 768 << 20},
-		{"decision without trained context", 4, 0, 8192, 512, false, 8192, 2 << 30},
-		{"decision with an already matching batch", 4, 8192, 8192, 8192, false, 8192, 2 << 30},
+		{"automatic generation", 0, 8192, 8192, 0, 0, 0},
+		{"medium generation", 0, 8192, 8192, 1024, 1024, 0},
+		{"explicit native default", 0, 8192, 8192, 2048, 2048, 0},
+		{"large logical batch", 0, 8192, 8192, 4096, 4096, 0},
+		{"decision uses requested context", 4, 32768, 8192, 512, 8192, 2 << 30},
+		{"decision caps at trained context", 4, 1024, 8192, 512, 1024, 768 << 20},
+		{"decision without trained context", 4, 0, 8192, 512, 8192, 2 << 30},
+		{"decision with an already matching batch", 4, 8192, 8192, 8192, 8192, 2 << 30},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -2106,7 +2105,7 @@ func TestLlamaServerBatch(t *testing.T) {
 				"clef.decision.block_count": tt.headBlocks,
 			})
 			opts := api.Options{Runner: api.Runner{NumCtx: tt.numCtx, NumBatch: tt.numBatch}}
-			batch, memory := LlamaServerBatch(f, opts, tt.completion)
+			batch, memory := LlamaServerBatch(f, opts)
 			if batch != tt.wantBatch || memory != tt.wantMemory {
 				t.Fatalf("batch=%d memory=%d, want batch=%d memory=%d", batch, memory, tt.wantBatch, tt.wantMemory)
 			}

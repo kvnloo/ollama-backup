@@ -283,7 +283,7 @@ func (s *Server) scheduleRunnerForModel(ctx context.Context, m *Model, caps []mo
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	autoLlamaContext := numCtxAuto && m.isGGUF()
+	autoLlamaContext := numCtxAuto && m.isGGUF() && slices.Contains(caps, model.CapabilityCompletion)
 	if autoLlamaContext {
 		// llama-server takes a minimum and reports the fitted size after load.
 		opts.NumCtx = 4096

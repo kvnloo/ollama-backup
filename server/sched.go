@@ -596,45 +596,32 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 			}
 
 			// Choose GPUs for the largest context we might use.
-			predictedCtx := effectiveLlamaServerContext(req.opts.NumCtx, f, numParallel)
-			fitLimit := predictedCtx
+			minCtx := effectiveLlamaServerContext(req.opts.NumCtx, f, numParallel)
+			maxCtx := minCtx
 			if completion && len(gpus) > 0 && req.canFitContext(f) {
-				fitLimit = max(predictedCtx, modelTrainContext(f)*numParallel)
+				maxCtx = max(minCtx, modelTrainContext(f)*numParallel)
 			}
-			fitContext = fitLimit > predictedCtx
-			placementVRAM := llm.PredictServerVRAM(req.model.ModelPath, f, fitLimit)
-			loadGpus, launchOpts = selectLlamaServerPlacement(systemInfo, gpus, placementVRAM, req.opts)
+			fitContext = maxCtx > minCtx
+			minVRAM, maxVRAM := llm.PredictServerVRAM(req.model.ModelPath, f, minCtx, maxCtx)
+			loadGpus, launchOpts = selectLlamaServerPlacement(systemInfo, gpus, maxVRAM, req.opts)
 
-			freeMemory, gpuFreeMemory, systemLimited := availableMemoryForPlacement(systemInfo, loadGpus, launchOpts)
-			flashAttention := llm.LlamaServerFlashAttention(loadGpus)
-			req.applyAutomaticGenerationBatch(completion, fitLimit, flashAttention, loadGpus)
-			launchOpts.NumBatch = req.opts.NumBatch
+			freeMemory, gpuFreeMemory, systemLimited := availableMemoryForLoad(systemInfo, gpusForPlacement(loadGpus, launchOpts))
+			req.applyAutomaticGenerationBatch(completion, maxCtx, llm.LlamaServerFlashAttention(loadGpus), loadGpus)
 			var batchMemory uint64
-			launchOpts.NumBatch, batchMemory = llm.LlamaServerBatch(f, launchOpts, completion)
-			// Load beside another chat model only at the full context.
-			if fitContext && s.chatModelLoadedLocked() {
-				predictedCtx = fitLimit
-			}
-			predictedForLoad := llm.PredictServerVRAM(req.model.ModelPath, f, predictedCtx) + batchMemory
+			launchOpts.NumBatch, batchMemory = llm.LlamaServerBatch(f, req.opts)
 
-			// Pre-flight check: estimate whether the model fits in remaining memory.
-			// llama-server auto-detects layers based on available VRAM, so if
-			// we predict it won't fit, evict before spawning.
+			// Load beside another chat model only at the full context.
+			predictedCtx, predictedForLoad := minCtx, minVRAM
+			if fitContext && s.chatModelLoadedLocked() {
+				predictedCtx, predictedForLoad = maxCtx, maxVRAM
+			}
+			predictedForLoad += batchMemory
+
+			// Evict before spawning if the model would leave less than 20% free.
 			if requireFull && !explicitPartialGPUOffload(launchOpts, f) && len(s.loaded) > 0 && len(loadGpus) > 0 {
-				// Use 80% of free memory as threshold to leave headroom.
-				if predictedForLoad > freeMemory*80/100 {
-					slog.Info("llama-server model predicted to exceed available memory, evicting",
-						"predicted", format.HumanBytes2(predictedForLoad),
-						"predicted_num_ctx", predictedCtx,
-						"num_batch", launchOpts.NumBatch,
-						"available", format.HumanBytes2(freeMemory),
-						"gpu_free", format.HumanBytes2(gpuFreeMemory),
-						"system_free", format.HumanBytes2(systemInfo.FreeMemory),
-						"system_limited", systemLimited)
-					s.loadedMu.Unlock()
-					return true
-				}
-				slog.Info("llama-server model fits alongside existing models",
+				evict := predictedForLoad > freeMemory*80/100
+				slog.Info("checking room alongside loaded models",
+					"evict", evict,
 					"predicted", format.HumanBytes2(predictedForLoad),
 					"predicted_num_ctx", predictedCtx,
 					"num_batch", launchOpts.NumBatch,
@@ -642,6 +629,10 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 					"gpu_free", format.HumanBytes2(gpuFreeMemory),
 					"system_free", format.HumanBytes2(systemInfo.FreeMemory),
 					"system_limited", systemLimited)
+				if evict {
+					s.loadedMu.Unlock()
+					return true
+				}
 			}
 
 			if req.numCtxAuto && len(loadGpus) > 0 {
@@ -655,7 +646,7 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 				fitContext = fitContext && canFit
 			}
 
-			launchOpts = s.applyLlamaServerMmapDefaults(req, launchOpts, systemInfo, loadGpus, f, numParallel)
+			launchOpts = s.applyLlamaServerMmapDefaults(req, launchOpts, systemInfo, loadGpus, f, minVRAM)
 
 			config := llamaServerConfigForModel(req.model)
 			config.ContextShift = launchContextShift(req.shift, req.model)
@@ -966,18 +957,6 @@ func availableMemoryForLoad(systemInfo ml.SystemInfo, gpus []ml.DeviceInfo) (ava
 	return gpuFree, gpuFree, false
 }
 
-func availableMemoryForPlacement(systemInfo ml.SystemInfo, gpus []ml.DeviceInfo, opts api.Options) (available, gpuFree uint64, systemLimited bool) {
-	placementGpus := gpusForPlacement(gpus, opts)
-	if len(placementGpus) == 1 && opts.MainGPU != nil {
-		gpuFree = placementGpus[0].FreeMemory
-		available = availableMemoryForGPU(systemInfo, placementGpus[0])
-		systemLimited = available < gpuFree
-		return available, gpuFree, systemLimited
-	}
-
-	return availableMemoryForLoad(systemInfo, placementGpus)
-}
-
 func gpusForPlacement(gpus []ml.DeviceInfo, opts api.Options) []ml.DeviceInfo {
 	if opts.MainGPU != nil && *opts.MainGPU >= 0 && *opts.MainGPU < len(gpus) {
 		return []ml.DeviceInfo{gpus[*opts.MainGPU]}
@@ -1158,20 +1137,28 @@ func logSelectedGPUGroup(all, selected []ml.DeviceInfo) {
 		"available_gpu_count", len(all))
 }
 
-func (s *Scheduler) applyLlamaServerMmapDefaults(req *LlmRequest, launchOpts api.Options, systemInfo ml.SystemInfo, gpus []ml.DeviceInfo, f *gguf.Model, numParallel int) api.Options {
-	predictedCtx := effectiveLlamaServerContext(req.opts.NumCtx, f, numParallel)
-	predictedVRAM := llm.PredictServerVRAM(req.model.ModelPath, f, predictedCtx)
-	availableVRAM, _, _ := availableMemoryForPlacement(systemInfo, gpus, launchOpts)
-
-	if reason := disableMmapDefaultReason(runtime.GOOS, req.opts, gpus, f.KV().BlockCount(), predictedVRAM, availableVRAM); reason != "" {
+func (s *Scheduler) applyLlamaServerMmapDefaults(req *LlmRequest, launchOpts api.Options, systemInfo ml.SystemInfo, gpus []ml.DeviceInfo, f *gguf.Model, minVRAM uint64) api.Options {
+	if launchOpts.UseMMap != nil {
+		return launchOpts
+	}
+	// Reservations may have reduced the available memory since placement.
+	placement := gpusForPlacement(gpus, launchOpts)
+	availableVRAM, _, _ := availableMemoryForLoad(systemInfo, placement)
+	reason := disableMmapDefaultReason(runtime.GOOS, req.opts, gpus, f.KV().BlockCount(), minVRAM, availableVRAM)
+	if reason == "" && runtime.GOOS == "linux" && disableMmapForHostPressure(runtime.GOOS, req.opts, systemInfo,
+		placement, f.FileSize(), s.loadedMmapModelSizeLocked(), minVRAM, availableVRAM) {
+		reason = "host_memory_pressure"
+	}
+	if reason != "" {
 		useMmap := false
 		req.opts.UseMMap = &useMmap
 		req.useMMapAuto = true
 		slog.Info("disabling mmap for llama-server load by default",
 			"model", req.model.ModelPath,
-			"reason", reason)
-	} else {
-		s.maybeDisableMmapForHostPressure(req, launchOpts, systemInfo, gpus, f, numParallel)
+			"reason", reason,
+			"model_size", format.HumanBytes2(f.FileSize()),
+			"predicted_vram", format.HumanBytes2(minVRAM),
+			"available_vram", format.HumanBytes2(availableVRAM))
 	}
 
 	launchOpts.UseMMap = req.opts.UseMMap
@@ -1218,33 +1205,6 @@ func allDevicesLibrary(gpus []ml.DeviceInfo, library string) bool {
 		}
 	}
 	return true
-}
-
-func (s *Scheduler) maybeDisableMmapForHostPressure(req *LlmRequest, launchOpts api.Options, systemInfo ml.SystemInfo, gpus []ml.DeviceInfo, f *gguf.Model, numParallel int) {
-	modelSize := modelFileSize(req.model.modelPaths()...)
-	loadedMmapSize := s.loadedMmapModelSizeLocked()
-	predictedCtx := effectiveLlamaServerContext(req.opts.NumCtx, f, numParallel)
-	predictedVRAM := llm.PredictServerVRAM(req.model.ModelPath, f, predictedCtx)
-	availableVRAM, _, _ := availableMemoryForPlacement(systemInfo, gpus, launchOpts)
-	placementGpus := gpusForPlacement(gpus, launchOpts)
-
-	if !disableMmapForHostPressure(runtime.GOOS, req.opts, systemInfo, placementGpus, modelSize, loadedMmapSize, predictedVRAM, availableVRAM) {
-		return
-	}
-
-	useMmap := false
-	req.opts.UseMMap = &useMmap
-	req.useMMapAuto = true
-	slog.Info("disabling mmap for llama-server load due to host memory pressure",
-		"model", req.model.ModelPath,
-		"model_size", format.HumanBytes2(modelSize),
-		"loaded_mmap_size", format.HumanBytes2(loadedMmapSize),
-		"headroom", format.HumanBytes2(mmapHostPressureHeadroom(systemInfo.TotalMemory)),
-		"system_free", format.HumanBytes2(systemInfo.FreeMemory),
-		"system_total", format.HumanBytes2(systemInfo.TotalMemory),
-		"predicted_vram", format.HumanBytes2(predictedVRAM),
-		"available_vram", format.HumanBytes2(availableVRAM),
-	)
 }
 
 func disableMmapForHostPressure(goos string, opts api.Options, systemInfo ml.SystemInfo, gpus []ml.DeviceInfo, modelSize, loadedMmapSize, predictedVRAM, availableVRAM uint64) bool {
