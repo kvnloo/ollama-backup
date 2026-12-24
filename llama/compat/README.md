@@ -31,6 +31,10 @@ intentionally skipped so a developer can iterate on a local llama.cpp tree.
   tuning from upstream #34153 at head size 64 on RDNA2 cards with AMD's Windows
   driver, where it more than halves prompt speed. Remove it once upstream fixes
   this.
+- `003-arm-sve-q6-k.patch` - loads exactly 16 scale bytes per row in the
+  128-bit SVE Q6_K dot product. This fixes a warmup crash when Mistral 5 Nano
+  runs a shared expert on the CPU on GB10. Remove it once the pinned llama.cpp
+  includes the fix.
 - `compat.cmake` - CMake glue that invokes the shared
   `cmake/apply-git-patches.cmake` idempotent applier (used by
   `llama/server/CMakeLists.txt`) for every `*.patch` under
@@ -131,6 +135,9 @@ git diff -- \
 git diff -- \
     ggml/src/ggml-vulkan/ggml-vulkan.cpp \
     > /path/to/ollama/llama/compat/002-vulkan-rdna2-flash-attn.patch
+git diff -- \
+    ggml/src/ggml-cpu/arch/arm/quants.c \
+    > /path/to/ollama/llama/compat/003-arm-sve-q6-k.patch
 ```
 
 ## Implementation Notes
