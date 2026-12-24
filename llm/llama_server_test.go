@@ -2439,15 +2439,6 @@ func TestAppendMMProjArgs(t *testing.T) {
 			want:         []string{"base", "--mmproj", "model.gguf", "--no-mmproj-offload"},
 		},
 		{
-			name:         "reservation leaves no memory for projector offload",
-			projectors:   []string{"model.gguf"},
-			opts:         defaultOpts,
-			gpus:         []ml.DeviceInfo{{DeviceID: ml.DeviceID{Library: "CUDA"}, BackendFreeMemory: 8 << 30, TotalMemory: 8 << 30}},
-			mmprojMemory: 933 << 20,
-			modelLayers:  81,
-			want:         []string{"base", "--mmproj", "model.gguf", "--no-mmproj-offload"},
-		},
-		{
 			name:         "integrated rocm gpu keeps projector offload when projector fits",
 			projectors:   []string{"model.gguf"},
 			opts:         defaultOpts,
@@ -2658,37 +2649,24 @@ func TestMMProjFitTargetExtraEnvs(t *testing.T) {
 
 		launch.projectors = nil
 		assertFitTarget(t, launch.extraEnvsForStart(), defaultFitTargetMiB+4096)
-
-		launch.config.FitContext = false
-		launch.gpus[0].ReserveMemory(2 << 30)
-		assertFitTarget(t, launch.extraEnvsForStart(), defaultFitTargetMiB+6144)
 	})
-	t.Run("keeps memory used by other apps reserved at the minimum context", func(t *testing.T) {
-		launch := newLaunch(nil)
-		launch.projectors = nil
-		launch.gpus = []ml.DeviceInfo{
-			{DeviceID: ml.DeviceID{Library: "CUDA"}, FreeMemory: 5 << 30, BackendFreeMemory: 12 << 30},
-		}
-		assertFitTarget(t, launch.extraEnvsForStart(), defaultFitTargetMiB+7*1024)
-	})
-	t.Run("reserves memory in visible device order", func(t *testing.T) {
+	t.Run("adds memory the backend leaves out when fitting the context", func(t *testing.T) {
 		launch := newLaunch(nil)
 		launch.projectors = nil
 		launch.config.FitContext = true
 		launch.gpus = []ml.DeviceInfo{
-			{DeviceID: ml.DeviceID{Library: "CUDA", ID: "1"}, FreeMemory: 16 << 30, BackendFreeMemory: 24 << 30},
-			{DeviceID: ml.DeviceID{Library: "CUDA", ID: "0"}, FreeMemory: 24 << 30},
+			{DeviceID: ml.DeviceID{Library: "CUDA"}, FreeMemory: 20 << 30, BackendFreeMemory: 24 << 30},
+			{DeviceID: ml.DeviceID{Library: "CUDA", ID: "1"}, FreeMemory: 24 << 30},
 		}
-		if got := launch.extraEnvsForStart()[llamaArgFitTargetEnv]; got != "9216,1024" {
-			t.Fatalf("per-device fit targets = %q, want 9216,1024", got)
-		}
+		assertFitTarget(t, launch.extraEnvsForStart(), defaultFitTargetMiB+4096)
 
+		t.Setenv("OLLAMA_GPU_OVERHEAD", fmt.Sprint(1<<30))
+		assertFitTarget(t, launch.extraEnvsForStart(), defaultFitTargetMiB+5120)
+
+		// A fixed context can't shrink, so this would cost GPU layers.
 		launch.config.FitContext = false
-		for i := range launch.gpus {
-			launch.gpus[i].ReserveMemory(512*bytesPerMiB + 1)
-		}
-		if got := launch.extraEnvsForStart()[llamaArgFitTargetEnv]; got != "9729,1537" {
-			t.Fatalf("per-device fit targets after reservation = %q, want 9729,1537", got)
+		if got, ok := launch.extraEnvsForStart()[llamaArgFitTargetEnv]; ok {
+			t.Fatalf("fit target = %q for a fixed context, want none", got)
 		}
 	})
 	t.Run("leaves room for a small draft model in the default target", func(t *testing.T) {
