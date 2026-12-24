@@ -104,7 +104,6 @@ type acpServer struct {
 type acpSession struct {
 	id          string
 	task        taskSession
-	mcp         acpMCP
 	active      *acpTurn
 	models      []acpChoice
 	configuring bool
@@ -132,7 +131,7 @@ type acpCall struct {
 }
 
 func (s *acpSession) close() {
-	s.mcp.close()
+	s.task.mcp.Close()
 	s.task.outputs.Close()
 }
 
@@ -290,7 +289,8 @@ func (a *acpServer) newSession(ctx context.Context, id json.RawMessage, p acpSet
 		a.reply(id, result)
 		return
 	}
-	if err := s.mcp.connect(ctx, dir, p.MCPServers); err != nil {
+	s.task.mcp, err = openACPMCP(ctx, dir, p.MCPServers)
+	if err != nil {
 		s.close()
 		a.fail(id, -32602, err.Error())
 		return

@@ -36,6 +36,7 @@ Switching models keeps the conversation, loads the destination system prompt and
 | `/clear` | Clear the working conversation, permission grants and saved command output. The editor retains its transcript. Model defaults still apply. |
 | `/compact` | Summarize the conversation and keep the result in the working context. |
 | `/skills` | List available skills for a tool-capable model. |
+| `/mcp` | List the tools discovered when the client supplied MCP servers. |
 | `/SKILL_NAME task` | Activate a listed skill for this request. The usual tool permissions apply. |
 
 Ollama advertises these through [ACP slash commands](https://agentclientprotocol.com/protocol/v1/slash-commands). It discovers skills in user and project `.agents/skills` and `.ollama/skills` directories at session creation. Skill descriptions enter the task prompt and activated instructions can reach the selected model.
@@ -72,6 +73,20 @@ Clients with [terminal support](https://agentclientprotocol.com/protocol/v1/term
 - Only connect a client you trust. [Stdio MCP servers](https://agentclientprotocol.com/protocol/v1/session-setup) supplied by the client **start during session setup** with the user's privileges. They need an absolute executable path. Pass environment variables explicitly. Ollama supplies `PATH` and no account credentials. The working directory is not a sandbox. External servers and approved shell commands can access resources outside the project.
 - `session/cancel` interrupts the turn, including pending approvals. `session/close` cancels and releases a session. Closing stdin stops all sessions. Cancellation cannot roll back side effects that already occurred.
 - History is in memory. This build omits session restore, web tools, embedded media and remote MCP transports. MCP tool discovery runs at session creation. Tool results support text and structured JSON.
+
+## Trying MCP from the terminal
+
+For interactive use without an editor, pass a trusted JSON file to `ollama run -x`. The file overrides `~/.ollama/mcp.json` for this session. Its server commands run on demand with your privileges. Only use definitions you trust. From the repository root, try the included local server with an installed tool-capable model.
+
+```sh
+config=$(mktemp)
+echo '{"mcpServers":{"shop":{"command":"python3","args":["-I","-B","cmd/tui/chat/testdata/mcp-server"]}}}' > "$config"
+/tmp/ollama-acp run -x gemma4:e2b --permission-mode ask --mcp-config "$config"
+```
+
+Use `/mcp` to browse servers and tools. Enter `/setup-mcp Get a quote for seven notebooks from shop`, approve the call, then press Ctrl+O to inspect the result. The harness handles the skill’s `mcp` commands directly. No separate MCP executable is required. For a pipe or one-shot prompt, select a permission mode explicitly.
+
+Each server takes either `command` with optional `args` and `env`, or a Streamable HTTP `url` with optional `headers`. Use HTTPS except on loopback. Reference environment variables in `env` and `headers` with `${NAME}`. The model receives tool definitions and results. Servers receive arguments for approved calls. In `--acp` mode the editor supplies stdio servers through `session/new` and `--mcp-config` is unavailable.
 
 ## Repeatable checks
 
