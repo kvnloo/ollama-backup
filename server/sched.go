@@ -42,9 +42,16 @@ type LlmRequest struct {
 	// evict-all-and-retry. Prevents infinite retry on persistent load failures.
 	oomRetryAttempted bool
 
-	// numCtxAuto is true when NumCtx came from Ollama's automatic VRAM-tier
-	// default rather than explicit request, model, or environment config.
+	// numCtxAuto is true when NumCtx came from Ollama's default rather than
+	// explicit request, model, or environment config. llama-server then loads
+	// the largest context that fits.
 	numCtxAuto bool
+
+	// retryNumCtx is the context to try when an automatic one ran out of memory.
+	retryNumCtx int
+
+	// loadGPUs are the GPUs that need more free memory after a failed load.
+	loadGPUs []ml.DeviceInfo
 
 	// numBatchAuto is true when NumBatch came from Ollama's default options
 	// rather than an explicit request or model option.
@@ -386,7 +393,7 @@ func (s *Scheduler) processPending(ctx context.Context) {
 						continue
 					}
 
-					runnerToExpire = s.findRunnerToUnload()
+					runnerToExpire = s.findRunnerToUnload(pending.loadGPUs...)
 				}
 
 				if runnerToExpire == nil {
@@ -581,6 +588,8 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 	var f *gguf.Model
 	loadGpus := gpus
 	var launchOpts api.Options
+	var fitContext bool
+	var minNumCtx int // smallest automatic context, or zero if it isn't automatic
 
 	if llama == nil {
 		var err error
@@ -594,49 +603,35 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 				return false
 			}
 
-			predictedCtx := effectiveLlamaServerContext(req.opts.NumCtx, f, numParallel)
-			predicted := llm.PredictServerVRAM(req.model.ModelPath, f, predictedCtx)
-			loadGpus, launchOpts = selectLlamaServerPlacement(systemInfo, gpus, predicted, req.opts)
-			availableForBatch, _, _ := availableMemoryForPlacement(systemInfo, loadGpus, launchOpts)
-			flashAttention := llm.LlamaServerFlashAttention(loadGpus)
-			req.applyAutomaticGenerationBatch(completion, predictedCtx, predicted, availableForBatch, flashAttention, loadGpus)
-			launchOpts.NumBatch = req.opts.NumBatch
-			var batchMemory uint64
-			launchOpts.NumBatch, batchMemory = llm.LlamaServerBatch(f, launchOpts, completion)
-			predictedForLoad := predicted + batchMemory
-
-			// Pre-flight check: estimate whether the model fits in remaining memory.
-			// llama-server auto-detects layers based on available VRAM, so if
-			// we predict it won't fit, evict before spawning.
-			if requireFull && !explicitPartialGPUOffload(launchOpts, f) && len(s.loaded) > 0 && len(loadGpus) > 0 {
-				freeMemory, gpuFreeMemory, systemLimited := availableMemoryForPlacement(systemInfo, loadGpus, launchOpts)
-				// Use 80% of free memory as threshold to leave headroom.
-				if predictedForLoad > freeMemory*80/100 {
-					slog.Info("llama-server model predicted to exceed available memory, evicting",
-						"predicted", format.HumanBytes2(predictedForLoad),
-						"predicted_num_ctx", predictedCtx,
-						"num_batch", launchOpts.NumBatch,
-						"available", format.HumanBytes2(freeMemory),
-						"gpu_free", format.HumanBytes2(gpuFreeMemory),
-						"system_free", format.HumanBytes2(systemInfo.FreeMemory),
-						"system_limited", systemLimited)
-					s.loadedMu.Unlock()
-					return true
+			if completion && req.numCtxAuto && len(gpus) > 0 && !explicitPartialGPUOffload(req.opts, f) {
+				minNumCtx = minFitContext
+				if req.model.CheckCapabilities(model.CapabilityTools) == nil {
+					minNumCtx = minFitContextTools
 				}
-				slog.Info("llama-server model fits alongside existing models",
-					"predicted", format.HumanBytes2(predictedForLoad),
-					"predicted_num_ctx", predictedCtx,
-					"num_batch", launchOpts.NumBatch,
-					"available", format.HumanBytes2(freeMemory),
-					"gpu_free", format.HumanBytes2(gpuFreeMemory),
-					"system_free", format.HumanBytes2(systemInfo.FreeMemory),
-					"system_limited", systemLimited)
+				// Other GPUs that share memory with the CPU report more than is free,
+				// so they keep the default context.
+				shared := slices.ContainsFunc(gpus, func(g ml.DeviceInfo) bool { return g.Integrated && g.Library != "Metal" })
+				fitContext = !req.oomRetryAttempted && !shared
+				if fitContext || req.oomRetryAttempted {
+					req.opts.NumCtx = max(minNumCtx, req.retryNumCtx)
+				}
 			}
+
+			fullCtx := effectiveLlamaServerContext(req.opts.NumCtx, f, numParallel)
+			if fitContext {
+				fullCtx = modelTrainContext(f) * numParallel
+			}
+			loadGpus, launchOpts = selectLlamaServerPlacement(systemInfo, gpus, llm.PredictServerVRAM(req.model.ModelPath, f, fullCtx), req.opts)
+			if completion && req.numBatchAuto {
+				launchOpts.NumBatch = 0 // llama-server's default
+			}
+			launchOpts.NumBatch = llm.LlamaServerBatch(f, launchOpts)
 
 			launchOpts = s.applyLlamaServerMmapDefaults(req, launchOpts, systemInfo, loadGpus, f, numParallel)
 
 			config := llamaServerConfigForModel(req.model)
 			config.ContextShift = launchContextShift(req.shift, req.model)
+			config.FitContext = fitContext
 			llama, err = s.newServerFn(systemInfo, loadGpus, req.model.ModelPath, f, req.model.AdapterPaths, req.model.ProjectorPaths, launchOpts, numParallel, config)
 			if err != nil {
 				// some older models are not compatible with newer versions of llama.cpp
@@ -687,6 +682,13 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 			"overhead", format.HumanBytes2(envconfig.GpuOverhead()))
 	}
 
+	if !req.model.IsMLX() {
+		// Only a model that shares these GPUs can make room.
+		req.loadGPUs = loadGpus
+		requireFull = requireFull && len(loadGpus) > 0 && !explicitPartialGPUOffload(launchOpts, f) &&
+			s.findRunnerToUnload(loadGpus...) != nil
+	}
+
 	gpuIDs, err := llama.Load(req.ctx, systemInfo, loadGpus, requireFull)
 	if err != nil {
 		if errors.Is(err, llm.ErrLoadRequiredFull) {
@@ -698,10 +700,16 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 				req.errCh <- err
 				return false
 			}
+			if !req.model.IsMLX() {
+				// llama-server has already exited. Start it again once there is room.
+				s.activeLoading.Close()
+				s.activeLoading = nil
+			}
 			return true
 		}
 
 		slog.Warn("Load failed", "model", req.model.ModelPath, "error", err)
+		failedNumCtx := llama.ContextLength()
 		s.activeLoading.Close()
 		s.activeLoading = nil
 
@@ -709,24 +717,15 @@ func (s *Scheduler) load(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.De
 		loadedCount := len(s.loaded)
 		s.loadedMu.Unlock()
 		otherLoaded := loadedCount > 0
-		if !req.oomRetryAttempted && llm.IsOutOfMemory(err) {
-			if oldNumCtx, effectiveNumCtx, newNumCtx, oldNumBatch, newNumBatch, ok := req.reduceAutoNumCtxForLoadOOM(f, numParallel, completion, systemInfo, loadGpus, launchOpts); ok {
-				req.oomRetryAttempted = true
-				slog.Warn("llama-server load failed; reducing automatic context and retrying once",
-					"model", req.model.ModelPath,
-					"old_num_ctx", oldNumCtx,
-					"effective_num_ctx", effectiveNumCtx,
-					"new_num_ctx", newNumCtx,
-					"old_num_batch", oldNumBatch,
-					"new_num_batch", newNumBatch,
-					"loaded_count", loadedCount,
-					"evict_all", otherLoaded,
-					"error", err)
-				return true
-			}
-		}
-		if otherLoaded && !req.oomRetryAttempted && llm.IsOutOfMemory(err) {
+		// The GPU had less free memory than it reported. Halve an automatic
+		// context, then try the minimum.
+		firstTry := !req.oomRetryAttempted
+		if (firstTry && (otherLoaded || minNumCtx > 0) || req.retryNumCtx > 0) && llm.IsOutOfMemory(err) {
 			req.oomRetryAttempted = true
+			req.retryNumCtx = 0
+			if half := failedNumCtx / 2; firstTry && minNumCtx > 0 && half > minNumCtx {
+				req.retryNumCtx = half
+			}
 			slog.Warn("llama-server load failed; evicting all other models and retrying once", "model", req.model.ModelPath, "error", err)
 			return true
 		}
@@ -829,33 +828,11 @@ iGPUScan:
 	return false
 }
 
-func (req *LlmRequest) reduceAutoNumCtxForLoadOOM(f *gguf.Model, numParallel int, completion bool, systemInfo ml.SystemInfo, gpus []ml.DeviceInfo, launchOpts api.Options) (oldNumCtx, effectiveNumCtx, newNumCtx, oldNumBatch, newNumBatch int, ok bool) {
-	if !req.numCtxAuto {
-		return 0, 0, 0, 0, 0, false
-	}
-
-	oldNumCtx = req.opts.NumCtx
-	oldNumBatch = req.opts.NumBatch
-	effectiveNumCtx = oldNumCtx
-	if f != nil {
-		if trainCtx := int(f.KV().ContextLength()); trainCtx > 0 && effectiveNumCtx > trainCtx {
-			effectiveNumCtx = trainCtx
-		}
-	}
-
-	newNumCtx, ok = nextLowerAutoNumCtx(effectiveNumCtx)
-	if !ok || newNumCtx >= oldNumCtx {
-		return 0, 0, 0, 0, 0, false
-	}
-
-	req.opts.NumCtx = newNumCtx
-	predictedCtx := effectiveLlamaServerContext(req.opts.NumCtx, f, numParallel)
-	predictedVRAM := llm.PredictServerVRAM(req.model.ModelPath, f, predictedCtx)
-	available, _, _ := availableMemoryForPlacement(systemInfo, gpus, launchOpts)
-	req.applyAutomaticGenerationBatch(completion, predictedCtx, predictedVRAM, available, llm.LlamaServerFlashAttention(gpus), gpus)
-	newNumBatch = req.opts.NumBatch
-	return oldNumCtx, effectiveNumCtx, newNumCtx, oldNumBatch, newNumBatch, true
-}
+// llama-server moves layers to the CPU rather than fit less context than this.
+const (
+	minFitContext      = 4096
+	minFitContextTools = 16384
+)
 
 func explicitPartialGPUOffload(opts api.Options, f *gguf.Model) bool {
 	if opts.NumGPU <= 0 || f == nil {
@@ -867,119 +844,6 @@ func explicitPartialGPUOffload(opts api.Options, f *gguf.Model) bool {
 
 func effectiveLlamaServerContext(numCtx int, f *gguf.Model, numParallel int) int {
 	return effectiveModelContext(numCtx, f) * max(numParallel, 1)
-}
-
-const (
-	llamaServerGenerationBatchDefault     = 512
-	llamaServerGenerationBatchConstrained = 256
-	llamaServerGenerationBatchMedium      = 1024
-	llamaServerGenerationBatchLarge       = 2048
-
-	llamaServerGenerationBatchMediumHeadroomPercent = 75
-	llamaServerGenerationBatchLargeHeadroomPercent  = 60
-)
-
-func (req *LlmRequest) applyAutomaticGenerationBatch(completion bool, effectiveCtx int, predictedVRAM, availableMemory uint64, flashAttention ml.FlashAttentionType, gpus []ml.DeviceInfo) {
-	if !completion || !req.numBatchAuto {
-		return
-	}
-
-	req.opts.NumBatch = automaticGenerationBatch(effectiveCtx, predictedVRAM, availableMemory, flashAttention, gpus)
-}
-
-func automaticGenerationBatch(effectiveCtx int, predictedVRAM, availableMemory uint64, flashAttention ml.FlashAttentionType, gpus []ml.DeviceInfo) int {
-	if flashAttention == ml.FlashAttentionDisabled && hasCUDADevice(gpus) {
-		if constrainedCUDAWithoutFlashAttention(effectiveCtx, gpus) {
-			return llamaServerGenerationBatchConstrained
-		}
-		return llamaServerGenerationBatchDefault
-	}
-
-	batch := generationBatchForContext(effectiveCtx)
-	for batch > llamaServerGenerationBatchDefault && !generationBatchFits(batch, predictedVRAM, availableMemory) {
-		batch = nextLowerGenerationBatch(batch)
-	}
-	return batch
-}
-
-func hasCUDADevice(gpus []ml.DeviceInfo) bool {
-	return slices.ContainsFunc(gpus, func(gpu ml.DeviceInfo) bool {
-		return gpu.Library == "CUDA"
-	})
-}
-
-func constrainedCUDAWithoutFlashAttention(effectiveCtx int, gpus []ml.DeviceInfo) bool {
-	if effectiveCtx <= 4096 {
-		return false
-	}
-	return slices.ContainsFunc(gpus, func(gpu ml.DeviceInfo) bool {
-		if gpu.Library != "CUDA" {
-			return false
-		}
-		memory := gpu.FreeMemory
-		if memory == 0 || (gpu.TotalMemory > 0 && gpu.TotalMemory < memory) {
-			memory = gpu.TotalMemory
-		}
-		return memory > 0 && memory <= 8*format.GibiByte
-	})
-}
-
-func generationBatchForContext(effectiveCtx int) int {
-	switch {
-	case effectiveCtx > 32768:
-		return llamaServerGenerationBatchLarge
-	case effectiveCtx > 4096:
-		return llamaServerGenerationBatchMedium
-	default:
-		return llamaServerGenerationBatchDefault
-	}
-}
-
-func generationBatchFits(batch int, predictedVRAM, availableMemory uint64) bool {
-	if predictedVRAM == 0 || availableMemory == 0 {
-		return true
-	}
-
-	threshold := availableMemory * 80 / 100
-	if predictedVRAM > threshold {
-		return false
-	}
-	if !generationBatchHasHeadroom(batch, predictedVRAM, availableMemory) {
-		return false
-	}
-
-	return llm.LlamaServerBatchMemory(batch) <= threshold-predictedVRAM
-}
-
-func generationBatchHasHeadroom(batch int, predictedVRAM, availableMemory uint64) bool {
-	switch {
-	case batch >= llamaServerGenerationBatchLarge:
-		return predictedVRAM <= availableMemory*llamaServerGenerationBatchLargeHeadroomPercent/100
-	case batch >= llamaServerGenerationBatchMedium:
-		return predictedVRAM <= availableMemory*llamaServerGenerationBatchMediumHeadroomPercent/100
-	default:
-		return true
-	}
-}
-
-func nextLowerGenerationBatch(batch int) int {
-	switch {
-	case batch > llamaServerGenerationBatchMedium:
-		return llamaServerGenerationBatchMedium
-	default:
-		return llamaServerGenerationBatchDefault
-	}
-}
-
-func nextLowerAutoNumCtx(numCtx int) (int, bool) {
-	switch {
-	case numCtx > 32768:
-		return 32768, true
-	case numCtx > 4096:
-		return 4096, true
-	default:
-		return 0, false
-	}
 }
 
 func availableMemoryForLoad(systemInfo ml.SystemInfo, gpus []ml.DeviceInfo) (available, gpuFree uint64, systemLimited bool) {
@@ -1387,7 +1251,12 @@ func (s *Scheduler) updateFreeSpace(allGpus []ml.DeviceInfo) {
 
 	// Now that we've summed up all the GPU usage predictions across all the loaded runners, update the gpu list
 	for i := range allGpus {
+		allGpus[i].ReservedMemory = envconfig.GpuOverhead()
 		if p, ok := predMap[allGpus[i].DeviceID]; ok {
+			if allGpus[i].Library == "Metal" || allGpus[i].Integrated || runtime.GOOS == "windows" {
+				// A new llama-server only sees its own memory use here.
+				allGpus[i].ReservedMemory += p
+			}
 			slog.Debug("gpu reported", "gpu", allGpus[i].ID, "library", allGpus[i].Library, "available", format.HumanBytes2(allGpus[i].FreeMemory))
 			if p > allGpus[i].TotalMemory {
 				// Shouldn't happen
@@ -1748,13 +1617,23 @@ func (s *Scheduler) expireRunnersForRuntimeOOM(model *Model, err error) {
 }
 
 // findRunnerToUnload finds a runner to unload to make room for a new model
-func (s *Scheduler) findRunnerToUnload() *runnerRef {
+// on the given GPUs, or on any if none are given.
+func (s *Scheduler) findRunnerToUnload(gpus ...ml.DeviceInfo) *runnerRef {
 	s.loadedMu.Lock()
 	runnerList := make([]*runnerRef, 0, len(s.loaded))
 	for _, r := range s.loaded {
 		runnerList = append(runnerList, r)
 	}
 	s.loadedMu.Unlock()
+	if len(gpus) > 0 {
+		runnerList = slices.DeleteFunc(runnerList, func(r *runnerRef) bool {
+			r.refMu.Lock()
+			defer r.refMu.Unlock()
+			return !slices.ContainsFunc(gpus, func(gpu ml.DeviceInfo) bool {
+				return gpu.Integrated || slices.Contains(r.gpus, gpu.DeviceID)
+			})
+		})
+	}
 	if len(runnerList) == 0 {
 		slog.Debug("no loaded runner to unload")
 		return nil

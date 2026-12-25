@@ -84,42 +84,24 @@ const (
 
 const (
 	llamaArgFitTargetEnv = "LLAMA_ARG_FIT_TARGET"
+	defaultFitTargetMiB  = 1024 // what llama-server leaves free unless told otherwise
 	bytesPerMiB          = 1 << 20
 
 	// mmprojOffloadHeadroom leaves 1 GiB for backend buffers beyond projector weights.
 	mmprojOffloadHeadroom = 1 << 30
 )
 
-// LlamaServerBatch resolves the batch size and extra memory allowance used
-// when deciding whether to load a model alongside other models.
-func LlamaServerBatch(f *gguf.Model, opts api.Options, completion bool) (int, uint64) {
-	batch := opts.NumBatch
+// LlamaServerBatch returns the batch size to launch with.
+func LlamaServerBatch(f *gguf.Model, opts api.Options) int {
+	if f.KV().Uint("decision.block_count") == 0 {
+		return opts.NumBatch
+	}
 	// These decision heads read the whole prompt without a KV cache, so the
 	// physical batch must hold the entire effective context.
-	wholePrompt := f.KV().Uint("decision.block_count") > 0
-	if wholePrompt {
-		batch = opts.NumCtx
-		if trainCtx := int(f.KV().ContextLength()); trainCtx > 0 {
-			batch = min(batch, trainCtx)
-		}
+	if trainCtx := int(f.KV().ContextLength()); trainCtx > 0 {
+		return min(opts.NumCtx, trainCtx)
 	}
-	if !completion && !wholePrompt {
-		return batch, 0
-	}
-	return batch, LlamaServerBatchMemory(batch)
-}
-
-// LlamaServerBatchMemory is the conservative extra memory allowance for a
-// generation or whole-prompt decision batch above the default batch size.
-func LlamaServerBatchMemory(batch int) uint64 {
-	switch {
-	case batch >= 2048:
-		return 2 << 30
-	case batch >= 1024:
-		return 768 << 20
-	default:
-		return 0
-	}
+	return opts.NumCtx
 }
 
 func boundedNumPredict(numPredict, numCtx int) int {
@@ -160,6 +142,9 @@ type llamaServerRunner struct {
 	memCPUMappedModel  uint64 // model weight bytes in mmap-backed CPU buffers (e.g. CPU_Mapped), parsed from llama-server logs
 	gpuLayers          uint64 // model layers loaded on GPU, parsed from llama-server logs
 	gpuLayerOverflow   int    // number of GPU-selected layers partially overflowed to CPU
+	requireFull        bool   // stop loading when doesNotFit is set
+	doesNotFit         atomic.Bool
+	fittedNumCtx       atomic.Int64 // total context after fit reduced it
 	status             *StatusWriter
 	options            api.Options
 	modelPath          string
@@ -513,7 +498,11 @@ func startLlamaServer(launch llamaServerLaunchConfig, out io.Writer) (cmd *exec.
 		"--host", "127.0.0.1",
 		"--no-webui",
 		"--offline",
-		"-c", strconv.Itoa(launch.opts.NumCtx * launch.numParallel),
+	}
+	if launch.config.FitContext {
+		params = append(params, "--fit-ctx", strconv.Itoa(launch.opts.NumCtx))
+	} else {
+		params = append(params, "-c", strconv.Itoa(launch.opts.NumCtx*launch.numParallel))
 	}
 	// The questions of a decision request share their prompt only while they
 	// run in parallel slots. Their prompts rarely repeat across requests, and
@@ -879,7 +868,21 @@ func shouldDisableMMProjOffload(opts api.Options, gpus []ml.DeviceInfo, modelLay
 func (launch llamaServerLaunchConfig) extraEnvsForStart() map[string]string {
 	pad, ok := launch.mmprojFitTargetMiB()
 	if !ok {
+		pad = defaultFitTargetMiB
+	}
+	reserved := make([]uint64, max(len(launch.gpus), 1))
+	for i, gpu := range launch.gpus {
+		reserved[i] = (gpu.ReservedMemory + bytesPerMiB - 1) / bytesPerMiB
+	}
+	if !ok && slices.Max(reserved) == 0 {
 		return launch.extraEnvs
+	}
+	fitTarget := func(base uint64) string {
+		var targets []string
+		for _, mib := range reserved {
+			targets = append(targets, strconv.FormatUint(base+pad+mib, 10))
+		}
+		return strings.Join(targets, ",")
 	}
 
 	if existing, ok := launch.extraEnvs[llamaArgFitTargetEnv]; ok {
@@ -890,7 +893,7 @@ func (launch llamaServerLaunchConfig) extraEnvsForStart() map[string]string {
 		}
 
 		envs := cloneStringMap(launch.extraEnvs)
-		envs[llamaArgFitTargetEnv] = strconv.FormatUint(existingTarget+pad, 10)
+		envs[llamaArgFitTargetEnv] = fitTarget(existingTarget)
 		return envs
 	}
 
@@ -901,7 +904,7 @@ func (launch llamaServerLaunchConfig) extraEnvsForStart() map[string]string {
 	}
 
 	envs := cloneStringMap(launch.extraEnvs)
-	envs[llamaArgFitTargetEnv] = strconv.FormatUint(pad, 10)
+	envs[llamaArgFitTargetEnv] = fitTarget(0)
 	return envs
 }
 
@@ -1232,10 +1235,11 @@ func imageTokenServerArgs(modelArch string) []string {
 
 // Load waits for llama-server to finish loading the model. llama-server loads
 // the model at startup and auto-detects GPU layers, so this just waits for
-// health to report ready. The scheduler handles full-fit preflight for
-// llama-server before this point.
-func (s *llamaServerRunner) Load(ctx context.Context, systemInfo ml.SystemInfo, gpus []ml.DeviceInfo, _ bool) ([]ml.DeviceID, error) {
+// health to report ready. With requireFull it returns ErrLoadRequiredFull before
+// loading weights if the context doesn't fit in free GPU memory.
+func (s *llamaServerRunner) Load(ctx context.Context, systemInfo ml.SystemInfo, gpus []ml.DeviceInfo, requireFull bool) ([]ml.DeviceID, error) {
 	slog.Info("loading model via llama-server", "model", s.modelPath)
+	s.requireFull = requireFull
 
 	if err := s.WaitUntilRunning(ctx); err != nil {
 		retried, retryErr := s.retryWithMMProjCPUOffload(err)
@@ -1243,6 +1247,13 @@ func (s *llamaServerRunner) Load(ctx context.Context, systemInfo ml.SystemInfo, 
 			return nil, retryErr
 		}
 		if !retried {
+			if s.launch.config.FitContext {
+				// Report the size that was too large.
+				s.options.NumCtx = int(s.metadata.KV().ContextLength())
+				if fitted := int(s.fittedNumCtx.Load()); fitted > 0 {
+					s.options.NumCtx = fitted / max(s.launch.numParallel, 1)
+				}
+			}
 			return nil, err
 		}
 		if err := s.WaitUntilRunning(ctx); err != nil {
@@ -1251,6 +1262,19 @@ func (s *llamaServerRunner) Load(ctx context.Context, systemInfo ml.SystemInfo, 
 	}
 	if err := s.removeSplitDirs(); err != nil {
 		slog.Debug("split GGUF alias cleanup deferred until runner shutdown", "error", err)
+	}
+
+	if s.launch.config.FitContext {
+		numCtx, err := s.fittedContextLength(ctx)
+		if err != nil {
+			slog.Warn("could not read the fitted context length, using the minimum", "num_ctx", s.options.NumCtx, "error", err)
+		} else {
+			slog.Info("fitted context to free memory", "num_ctx", numCtx)
+			if requireFull && numCtx < int(s.metadata.KV().ContextLength()) {
+				return nil, errors.Join(ErrLoadRequiredFull, s.stopProcess())
+			}
+			s.options.NumCtx = numCtx
+		}
 	}
 
 	// Verify that buffer size parsing captured GPU allocations.
@@ -1274,6 +1298,34 @@ func (s *llamaServerRunner) Load(ctx context.Context, systemInfo ml.SystemInfo, 
 	}
 
 	return deviceIDs, nil
+}
+
+// fittedContextLength returns the context llama-server chose for each request.
+func (s *llamaServerRunner) fittedContextLength(ctx context.Context) (int, error) {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, fmt.Sprintf("http://127.0.0.1:%d/props", s.port), nil)
+	if err != nil {
+		return 0, err
+	}
+	resp, err := s.httpClient().Do(req)
+	if err != nil {
+		return 0, err
+	}
+	defer resp.Body.Close()
+
+	var props struct {
+		Settings struct {
+			NumCtx int `json:"n_ctx"`
+		} `json:"default_generation_settings"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&props); err != nil {
+		return 0, err
+	}
+	if props.Settings.NumCtx <= 0 {
+		return 0, fmt.Errorf("no context length in /props: %s", resp.Status)
+	}
+	return props.Settings.NumCtx, nil
 }
 
 func (s *llamaServerRunner) retryWithMMProjCPUOffload(loadErr error) (bool, error) {
@@ -1300,7 +1352,8 @@ func (s *llamaServerRunner) shouldRetryMMProjCPUOffload(err error) bool {
 	if err == nil || s.mmprojOffloadOOMRetried || !IsOutOfMemory(err) || len(s.launch.projectors) == 0 {
 		return false
 	}
-	if s.launch.requiresMMProjGPUOffload() {
+	if s.launch.requiresMMProjGPUOffload() || s.launch.config.FitContext {
+		// The scheduler retries a fitted context with a smaller one instead.
 		return false
 	}
 	// llama-server --fit can select a text-layer placement that fits before
@@ -1320,6 +1373,8 @@ func (s *llamaServerRunner) resetLoadAccounting() {
 	s.memCPUMappedModel = 0
 	s.gpuLayers = 0
 	s.gpuLayerOverflow = 0
+	s.doesNotFit.Store(false)
+	s.fittedNumCtx.Store(0)
 	for k := range s.vramByDevice {
 		delete(s.vramByDevice, k)
 	}
@@ -1492,6 +1547,11 @@ func (s *llamaServerRunner) WaitUntilRunning(ctx context.Context) error {
 	var lastStatus ServerStatus = -1
 
 	for {
+		if s.requireFull && s.doesNotFit.Load() {
+			slog.Info("context does not fit in free memory", "elapsed", time.Since(s.loadStart))
+			return errors.Join(ErrLoadRequiredFull, s.stopProcess())
+		}
+
 		select {
 		case <-ctx.Done():
 			slog.Warn("client connection closed before llama-server finished loading, aborting load")
@@ -3153,6 +3213,7 @@ var deviceFreeRegex = regexp.MustCompile(`using device (\S+)\s+\(.*\)\s+-\s+(\d+
 var bufferSizeRegex = regexp.MustCompile(`(?m)(?:^|\n)[^\n:]*?([A-Za-z_][A-Za-z0-9_]*):\s+(\S+)\s+(layer input|rotation|h_nextn|model|KV|compute|output|RS)\s+buffer size\s*=\s*([\d.]+)\s*MiB`)
 
 var (
+	fittedNumCtxRegex         = regexp.MustCompile(`context size reduced from \d+ to (\d+)`)
 	offloadedLayersRegex      = regexp.MustCompile(`offloaded\s+(\d+)/(\d+)\s+layers to GPU`)
 	fitOverflowingLayersRegex = regexp.MustCompile(`common_params_fit_impl:\s+-\s+.+:\s+\d+\s+layers\s+\(\s*(\d+)\s+overflowing\)`)
 )
@@ -3197,6 +3258,15 @@ func (w *memoryParsingWriter) Write(b []byte) (int, error) {
 				devName := string(match[1])
 				if mib, err := strconv.ParseUint(string(match[2]), 10, 64); err == nil {
 					w.runner.systemFreeAtLoad[devName] = mib * 1024 * 1024
+				}
+			}
+			// Logged before weights load, for one GPU ("target of 1024 MiB") or several ("targets on all devices").
+			if bytes.Contains(b, []byte("cannot meet free memory target")) {
+				w.runner.doesNotFit.Store(true)
+			}
+			if match := fittedNumCtxRegex.FindSubmatch(b); match != nil {
+				if numCtx, err := strconv.ParseInt(string(match[1]), 10, 64); err == nil {
+					w.runner.fittedNumCtx.Store(numCtx)
 				}
 			}
 			for _, match := range offloadedLayersRegex.FindAllSubmatch(b, -1) {
