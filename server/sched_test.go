@@ -586,6 +586,50 @@ closeWait:
 	s.loadedMu.Unlock()
 }
 
+// A model that needs room is next, even if the busy one keeps getting requests.
+func TestSchedWaitingModelGetsItsTurn(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := InitScheduler(t.Context())
+		s.getGpuFn, s.getSystemInfoFn = getGpuFn, getSystemInfoFn
+		servers := map[string]*mockLlm{}
+		s.newServerFn = func(_ ml.SystemInfo, _ []ml.DeviceInfo, path string, _ *gguf.Model, _, _ []string, _ api.Options, _ int, _ llm.LlamaServerConfig) (llm.LlamaServer, error) {
+			return servers[path], nil
+		}
+		go s.processPending(t.Context())
+		go s.processCompleted(t.Context())
+
+		newModel := func(name string) *Model {
+			b := newScenarioRequest(t, t.Context(), name, 10*format.GigaByte, nil, map[ml.DeviceID]uint64{{Library: "Metal"}: 20 * format.GigaByte})
+			servers[b.req.model.ModelPath] = b.srv
+			return b.req.model
+		}
+		request := func(m *Model) (runner chan *runnerRef, finish func()) {
+			ctx, finish := context.WithCancel(t.Context())
+			runner, _ = s.getRunner(ctx, m, api.DefaultOptions(), &api.Duration{Duration: time.Hour}, false, false, nil, false)
+			synctest.Wait()
+			return runner, finish
+		}
+
+		busy, other := newModel("busy"), newModel("other")
+		first, finishFirst := request(busy)
+		require.Len(t, first, 1)
+		waiting, finishWaiting := request(other)
+		require.Empty(t, waiting, "there is only room for one model")
+		second, finishSecond := request(busy)
+		defer finishSecond()
+		require.Empty(t, second, "the other model was first")
+
+		finishFirst()
+		synctest.Wait()
+		require.Len(t, waiting, 1)
+		require.Empty(t, second)
+
+		finishWaiting()
+		synctest.Wait()
+		require.Len(t, second, 1)
+	})
+}
+
 func TestSchedGetRunner(t *testing.T) {
 	ctx, done := context.WithTimeout(t.Context(), 3*time.Second)
 	defer done()
@@ -912,6 +956,13 @@ func TestSchedUseLoadedRunner(t *testing.T) {
 	done()
 	fin := <-finished
 	require.Equal(t, req, fin)
+
+	// It still unloads if a request got it just before it had to make room.
+	r2 := &runnerRef{llama: llm1, unloading: true, numParallel: 1}
+	req.successCh = make(chan *runnerRef, 1)
+	req.useLoadedRunner(r2, finished)
+	require.Zero(t, r2.sessionDuration)
+	<-finished
 }
 
 func TestSchedUpdateFreeSpace(t *testing.T) {

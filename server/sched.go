@@ -405,6 +405,7 @@ func (s *Scheduler) processPending(ctx context.Context) {
 					runnerToExpire.expireTimer = nil
 				}
 				runnerToExpire.sessionDuration = 0
+				runnerToExpire.unloading = true
 				if runnerToExpire.refCount <= 0 {
 					s.expiredCh <- runnerToExpire
 				}
@@ -550,7 +551,7 @@ func (pending *LlmRequest) useLoadedRunner(runner *runnerRef, finished chan *Llm
 		runner.expireTimer.Stop()
 		runner.expireTimer = nil
 	}
-	if pending.sessionDuration != nil {
+	if pending.sessionDuration != nil && !runner.unloading {
 		runner.sessionDuration = pending.sessionDuration.Duration
 	}
 	pending.successCh <- runner
@@ -1308,6 +1309,7 @@ type runnerRef struct {
 	unloaded     func()
 	pid          int
 	loading      bool          // True only during initial load, then false forever
+	unloading    bool          // Has to make room, so new requests wait for their turn
 	gpus         []ml.DeviceID // Recorded at time of provisioning
 	discreteGPUs bool          // True if all devices are discrete GPUs - used to skip VRAM recovery check for iGPUs
 	runner       string
@@ -1369,6 +1371,9 @@ func (runner *runnerRef) reloadReason(ctx context.Context, req *LlmRequest) stri
 
 	if runner.Options == nil {
 		return "runner has no options"
+	}
+	if runner.unloading {
+		return "it has to make room for an earlier request"
 	}
 
 	// Don't reload runner if num_gpu=-1 was provided
