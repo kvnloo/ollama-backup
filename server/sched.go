@@ -613,13 +613,14 @@ func (s *Scheduler) loadOn(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.
 				fitContext = !partialGPU
 			}
 
+			if completion && req.numBatchAuto {
+				req.opts.NumBatch = 0 // llama-server's default
+			}
+
 			modelSize := modelFileSize(req.model.modelPaths()...)
 			loadGpus, launchOpts, canSpread = selectLlamaServerPlacement(systemInfo, gpus, modelSize, tryOneGPU, req.opts)
 			canSpread = canSpread && !explicitPartialGPUOffload(req.opts, f)
 			hasRoom := hasRoomFor(modelSize, availableMemory(systemInfo, loadGpus...))
-			if completion && req.numBatchAuto {
-				launchOpts.NumBatch = 0 // llama-server's default
-			}
 			launchOpts.NumBatch = llm.LlamaServerBatch(f, launchOpts)
 
 			launchOpts = s.applyLlamaServerMmapDefaults(req, launchOpts, systemInfo, loadGpus, f.KV().BlockCount(), modelSize, hasRoom)

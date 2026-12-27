@@ -1250,6 +1250,24 @@ func TestSchedNeedsReloadIgnoresAutomaticNumBatchDerivation(t *testing.T) {
 	require.True(t, runner.needsReload(ctx, req))
 }
 
+func TestSchedReloadsForExplicitNumBatch(t *testing.T) {
+	s := InitScheduler(t.Context())
+	scenario := newScenarioRequestWithContext(t, t.Context(), "model", format.GigaByte, nil, nil, 131072)
+	scenario.req.numBatchAuto = true
+	s.newServerFn = func(_ ml.SystemInfo, _ []ml.DeviceInfo, _ string, _ *gguf.Model, _, _ []string, opts api.Options, _ int, _ llm.LlamaServerConfig) (llm.LlamaServer, error) {
+		require.Zero(t, opts.NumBatch, "llama-server picks it")
+		return scenario.srv, nil
+	}
+	require.False(t, s.load(scenario.req, getSystemInfoFn(), getGpuFn(t.Context(), nil), false))
+	runner := <-scenario.req.successCh
+
+	req := &LlmRequest{model: scenario.req.model, opts: *runner.Options, numBatchAuto: true}
+	req.opts.NumBatch = api.DefaultOptions().NumBatch
+	require.False(t, runner.needsReload(t.Context(), req))
+	req.numBatchAuto = false
+	require.True(t, runner.needsReload(t.Context(), req))
+}
+
 func TestSchedNeedsReloadIgnoresAutomaticUseMMapDefault(t *testing.T) {
 	ctx, done := context.WithTimeout(t.Context(), 100*time.Millisecond)
 	defer done()
