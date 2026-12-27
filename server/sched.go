@@ -70,7 +70,7 @@ type Scheduler struct {
 	unloadedCh    chan any
 	cachePruneCh  chan struct{}
 
-	// loadedMu protects loaded, activeLoading and leaveFree
+	// loadedMu protects loaded, activeLoading, leaveFree and fullMemory
 	loadedMu sync.Mutex
 
 	// activeLoading is the model that we are currently working on loading,
@@ -83,6 +83,10 @@ type Scheduler struct {
 	// leaveFree is how much more memory fit leaves free on the next load of models
 	// that ran out of it with nothing left to unload.
 	leaveFree map[string]uint64
+
+	// fullMemory is how much memory MLX models need with their full context. They
+	// measure it when they load.
+	fullMemory map[string]uint64
 
 	loadFn          func(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.DeviceInfo, requireFull bool) bool
 	newServerFn     func(systemInfo ml.SystemInfo, gpus []ml.DeviceInfo, model string, f *gguf.Model, adapters []string, projectors []string, opts api.Options, numParallel int, config llm.LlamaServerConfig) (llm.LlamaServer, error)
@@ -140,6 +144,7 @@ func InitScheduler(ctx context.Context) *Scheduler {
 		cachePruneCh:    make(chan struct{}, 1),
 		loaded:          make(map[string]*runnerRef),
 		leaveFree:       make(map[string]uint64),
+		fullMemory:      make(map[string]uint64),
 		newServerFn:     llm.NewLlamaServer,
 		getGpuFn:        discover.GPUDevices,
 		getSystemInfoFn: discover.GetSystemInfo,
@@ -588,6 +593,9 @@ func (s *Scheduler) loadOn(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.
 	llama := s.activeLoading
 	var f *gguf.Model
 	loadGpus := gpus
+	if req.model.IsMLX() && len(gpus) > 0 {
+		loadGpus = []ml.DeviceInfo{mlxrunner.SelectGPU(gpus)} // it only uses one
+	}
 	var launchOpts api.Options
 	var fitContext, canSpread bool
 	var minNumCtx int
@@ -686,12 +694,20 @@ func (s *Scheduler) loadOn(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.
 		slog.Info("gpu memory", "id", gpu.ID, "library", gpu.Library, "free", format.HumanBytes2(gpu.FreeMemory), "reserved", format.HumanBytes2(gpu.ReservedMemory))
 	}
 
-	mustFit := requireFull
-	if !req.model.IsMLX() {
-		// Only a model that shares these GPUs can make room.
-		req.loadGPUs = loadGpus
-		mustFit = requireFull && (len(loadGpus) > 0 || fitContext) && !explicitPartialGPUOffload(launchOpts, f) &&
-			s.findRunnerToUnload(loadGpus...) != nil
+	// Only a model that shares these GPUs can make room.
+	req.loadGPUs = loadGpus
+	mustFit := requireFull && (len(loadGpus) > 0 || fitContext) && !explicitPartialGPUOffload(launchOpts, f) &&
+		s.findRunnerToUnload(loadGpus...) != nil
+	if mustFit && req.model.IsMLX() && completion && req.numCtxAuto {
+		// MLX allocates the context later, as a chat gets longer. Share the GPU only if
+		// all of it is known to fit.
+		s.loadedMu.Lock()
+		need, known := s.fullMemory[schedulerModelKey(req.model)]
+		s.loadedMu.Unlock()
+		if !known || need+envconfig.GpuOverhead() > availableMemory(systemInfo, loadGpus...) {
+			slog.Info("unloading another model to leave room for the full context", "model", req.model.ShortName)
+			return true
+		}
 	}
 
 	gpuIDs, err := llama.Load(req.ctx, systemInfo, loadGpus, mustFit || canSpread)
@@ -818,6 +834,11 @@ iGPUScan:
 		defer runner.refMu.Unlock()
 		if req.model.IsMLX() {
 			err = llama.WaitUntilRunning(req.ctx)
+			if m, ok := llama.(interface{ FullMemory() uint64 }); ok && err == nil && req.numCtxAuto {
+				s.loadedMu.Lock()
+				s.fullMemory[runner.modelKey] = m.FullMemory()
+				s.loadedMu.Unlock()
+			}
 		}
 		if err != nil {
 			slog.Error("error loading MLX runner", "error", err)

@@ -45,6 +45,7 @@ type Client struct {
 	gpus                []ml.DeviceID // the GPU it runs on, if known
 	contextLength       atomic.Int64
 	memory              atomic.Uint64
+	fullMemory          atomic.Uint64
 	embeddingDimensions atomic.Value // []int
 	done                chan struct{}
 	doneErr             error // valid after done is closed
@@ -351,6 +352,12 @@ func (c *Client) ContextLength() int {
 	return int(c.contextLength.Load())
 }
 
+// FullMemory returns how much memory a loaded model needs with its full context,
+// or 0 if it doesn't know.
+func (c *Client) FullMemory() uint64 {
+	return c.fullMemory.Load()
+}
+
 // Detokenize implements llm.LlamaServer.
 func (c *Client) Detokenize(ctx context.Context, tokens []int) (string, error) {
 	ids32 := make([]int32, len(tokens))
@@ -447,8 +454,8 @@ func (c *Client) HasExited() bool {
 	}
 }
 
-// mlxGPU returns the GPU that MLX uses, which is the first one it supports.
-func mlxGPU(gpus []ml.DeviceInfo) ml.DeviceInfo {
+// SelectGPU returns the GPU that MLX uses, which is the first one it supports.
+func SelectGPU(gpus []ml.DeviceInfo) ml.DeviceInfo {
 	for _, gpu := range gpus {
 		if gpu.Library == "CUDA" || gpu.Library == "Metal" {
 			return gpu
@@ -460,7 +467,7 @@ func mlxGPU(gpus []ml.DeviceInfo) ml.DeviceInfo {
 // Load checks whether the model fits in GPU memory and starts the subprocess.
 func (c *Client) Load(ctx context.Context, systemInfo ml.SystemInfo, gpus []ml.DeviceInfo, requireFull bool) ([]ml.DeviceID, error) {
 	if len(gpus) > 0 {
-		gpu := mlxGPU(gpus)
+		gpu := SelectGPU(gpus)
 		c.gpus = []ml.DeviceID{gpu.DeviceID}
 		modelSize := c.memory.Load()
 		available := gpu.FreeMemory
@@ -630,6 +637,7 @@ type statusResponse struct {
 	Progress      int
 	ContextLength int
 	Memory        uint64
+	FullMemory    uint64
 
 	// EmbeddingDimensions lists the model's trained matryoshka truncation
 	// sizes, when it declares any.
@@ -669,6 +677,7 @@ func (c *Client) Ping(ctx context.Context) error {
 
 	c.contextLength.Store(int64(status.ContextLength))
 	c.memory.Store(status.Memory)
+	c.fullMemory.Store(status.FullMemory)
 	c.embeddingDimensions.Store(status.EmbeddingDimensions)
 
 	return nil

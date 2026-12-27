@@ -134,6 +134,7 @@ func run(runnerCtx context.Context, modelName string, port, requestedContext int
 			Status:        0,
 			Progress:      100,
 			ContextLength: runner.servingContext,
+			FullMemory:    runner.fullMemory,
 			Memory:        memoryCache.Memory(),
 		}
 		if em, ok := runner.Model.(interface{ EmbeddingDimensions() []int }); ok {

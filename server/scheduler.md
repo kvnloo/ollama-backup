@@ -76,8 +76,10 @@ set the context length, it never changes.
 
 ## MLX
 
-MLX models grow their context as a chat gets longer. Nothing is set aside for it, so
-the scheduler only checks that the model itself fits.
+MLX allocates a model's context as a chat gets longer. The same rule applies: a chat
+model loads next to others only if its full context will fit too. How much memory that
+takes is measured when it loads, so the first time it always unloads the others on that
+GPU. A model that loads after it can still take memory that its context hasn't used yet.
 
 `ollama ps` shows how long the context can get before the GPU runs out of memory, and
 `ollama launch` gives agents that number. The MLX runner works it out when it loads a

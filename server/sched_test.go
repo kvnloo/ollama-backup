@@ -1563,6 +1563,56 @@ func TestSchedLlamaServerEvictsWhenVRAMInsufficient(t *testing.T) {
 	}
 }
 
+// MLX allocates a chat model's context later, but all of it has to fit next to the
+// loaded models. How much memory that takes is measured when the model loads.
+func TestSchedMLXSharesOnlyWithFullContext(t *testing.T) {
+	for _, tt := range []struct {
+		name       string
+		capability string
+		fullMemory uint64 // from an earlier load, 0 if this is the first one
+		explicit   bool
+		loadedOn   string
+		wantEvict  bool
+	}{
+		{"first load", "completion", 0, false, "0", true},
+		{"full context fits", "completion", 10 << 30, false, "0", false},
+		{"full context doesn't fit", "completion", 13 << 30, false, "0", true},
+		{"context length is set", "completion", 0, true, "0", false},
+		{"embeddings", "embedding", 0, false, "0", false},
+		{"other GPU", "completion", 0, false, "1", false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			s := InitScheduler(t.Context())
+			device := func(library, id string) ml.DeviceInfo {
+				return ml.DeviceInfo{DeviceID: ml.DeviceID{Library: library, ID: id}, TotalMemory: 24 << 30, FreeMemory: 12 << 30}
+			}
+			gpus := []ml.DeviceInfo{device("Vulkan", "0"), device("CUDA", "0"), device("CUDA", "1")}
+			scenario := newScenarioRequest(t, t.Context(), "mlx", 5<<30, nil, nil)
+			scenario.req.model = &Model{ShortName: "mlx", Config: model.ConfigV2{ModelFormat: "safetensors", Capabilities: []string{tt.capability}}}
+			scenario.req.numCtxAuto = !tt.explicit
+			scenario.srv.modelPath, scenario.srv.fullMemory = "mlx", tt.fullMemory
+			load := func(requireFull bool) (evict bool) {
+				s.activeLoading = scenario.srv
+				if evict = s.load(scenario.req, getSystemInfoFn(), gpus, requireFull); !evict {
+					<-scenario.req.successCh
+				}
+				return evict
+			}
+			if tt.fullMemory > 0 {
+				require.False(t, load(false))
+				clear(s.loaded)
+			}
+
+			other := &runnerRef{llama: &mockLlm{}, gpus: []ml.DeviceID{{Library: "CUDA", ID: tt.loadedOn}}}
+			s.loaded["other"] = other
+			require.Equal(t, tt.wantEvict, load(true))
+			if tt.wantEvict {
+				require.Same(t, other, s.findRunnerToUnload(scenario.req.loadGPUs...))
+			}
+		})
+	}
+}
+
 func TestSchedTriesOneGPUFirst(t *testing.T) {
 	device := func(library, id string) ml.DeviceInfo {
 		return ml.DeviceInfo{DeviceID: ml.DeviceID{Library: library, ID: id}, TotalMemory: 24 << 30, FreeMemory: 20 << 30, Integrated: library == "Vulkan"}
@@ -2368,6 +2418,7 @@ type mockLlm struct {
 	vramSize          uint64
 	totalSize         uint64
 	contextLength     int
+	fullMemory        uint64
 	vramByGPU         map[ml.DeviceID]uint64
 
 	// loadErr, if non-nil, is returned from Load() to simulate a post-spawn
@@ -2447,6 +2498,7 @@ func (s *mockLlm) GetDeviceInfos(ctx context.Context) []ml.DeviceInfo { return n
 func (s *mockLlm) HasExited() bool                                    { return false }
 func (s *mockLlm) GetActiveDeviceIDs() []ml.DeviceID                  { return nil }
 func (s *mockLlm) ContextLength() int                                 { return s.contextLength }
+func (s *mockLlm) FullMemory() uint64                                 { return s.fullMemory }
 
 func TestRunnerCanBeEvicted(t *testing.T) {
 	ctx, done := context.WithTimeout(t.Context(), 500*time.Millisecond)
