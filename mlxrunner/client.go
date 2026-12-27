@@ -17,6 +17,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -40,7 +41,8 @@ import (
 type Client struct {
 	port                int
 	modelName           string
-	numCtx              int // context the user asked for, or 0
+	numCtx              int           // context the user asked for, or 0
+	gpus                []ml.DeviceID // the GPU it runs on, if known
 	contextLength       atomic.Int64
 	memory              atomic.Uint64
 	embeddingDimensions atomic.Value // []int
@@ -445,16 +447,27 @@ func (c *Client) HasExited() bool {
 	}
 }
 
+// mlxGPU returns the GPU that MLX uses, which is the first one it supports.
+func mlxGPU(gpus []ml.DeviceInfo) ml.DeviceInfo {
+	for _, gpu := range gpus {
+		if gpu.Library == "CUDA" || gpu.Library == "Metal" {
+			return gpu
+		}
+	}
+	return gpus[0]
+}
+
 // Load checks whether the model fits in GPU memory and starts the subprocess.
 func (c *Client) Load(ctx context.Context, systemInfo ml.SystemInfo, gpus []ml.DeviceInfo, requireFull bool) ([]ml.DeviceID, error) {
 	if len(gpus) > 0 {
+		gpu := mlxGPU(gpus)
+		c.gpus = []ml.DeviceID{gpu.DeviceID}
 		modelSize := c.memory.Load()
-		// We currently only use the first GPU with MLX
-		available := gpus[0].FreeMemory
-		if requireFull && gpus[0].Integrated && systemInfo.FreeMemory > 0 && systemInfo.FreeMemory < available {
+		available := gpu.FreeMemory
+		if requireFull && gpu.Integrated && systemInfo.FreeMemory > 0 && systemInfo.FreeMemory < available {
 			available = systemInfo.FreeMemory
 		}
-		overhead := gpus[0].MinimumMemory() + envconfig.GpuOverhead()
+		overhead := gpu.MinimumMemory() + envconfig.GpuOverhead()
 		if available > overhead {
 			available -= overhead
 		} else {
@@ -594,7 +607,7 @@ func (c *Client) Load(ctx context.Context, systemInfo ml.SystemInfo, gpus []ml.D
 		close(c.done)
 	}()
 
-	return nil, nil
+	return c.gpus, nil
 }
 
 // ModelPath implements llm.LlamaServer.
@@ -734,6 +747,9 @@ func (c *Client) LastMemorySize() (total, vram uint64) {
 
 // VRAMByGPU implements llm.LlamaServer.
 func (c *Client) VRAMByGPU(id ml.DeviceID) uint64 {
+	if len(c.gpus) > 0 && !slices.Contains(c.gpus, id) {
+		return 0
+	}
 	return c.currentMemory()
 }
 
