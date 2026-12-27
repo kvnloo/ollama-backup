@@ -39,9 +39,10 @@ GPU, or on one that shares the RAM, stay within the limit.
 ## Multiple models
 
 A second model loads next to the first only if it gets its full context. To make
-room, the scheduler unloads an idle model. If all of them are busy, it waits for
-one to finish. New requests for that one then wait for their turn, so a busy model
-can't keep another from loading.
+room, the scheduler unloads the idle model with the shortest `keep_alive`, or the one
+used longest ago if that's the same for all. If all of them are busy, it waits for one
+to finish. New requests for that one then wait for their turn, so a busy model can't
+keep another from loading.
 
 RAG apps use an embedding model and a chat model for every question. If the two don't
 fit together with their full context, they are reloaded each time, which takes
