@@ -1938,6 +1938,7 @@ func TestSchedLoadOOM(t *testing.T) {
 			}
 			require.EqualError(t, <-scenario.req.errCh, "not enough memory to load model with a context length of 65536")
 			require.Equal(t, tt.want, attempts)
+			require.Zero(t, s.leaveFree[schedulerModelKey(scenario.req.model)], "the next request starts over")
 		})
 	}
 }
@@ -2219,11 +2220,30 @@ func TestSchedRuntimeOOMExpiresLoadedRunners(t *testing.T) {
 	require.Equal(t, time.Duration(0), other.sessionDuration)
 	require.Len(t, s.expiredCh, 2)
 	require.Empty(t, s.leaveFree, "unloading the other model made room")
+}
 
-	delete(s.loaded, other.modelKey)
-	current.numCtxAuto, current.minNumCtx = true, minAutoContext
-	s.expireRunnersForRuntimeOOM(currentModel, errors.New("cudaMalloc failed: out of memory"))
-	require.EqualValues(t, 1<<30, s.leaveFree[current.modelKey])
+func TestSchedRuntimeOOMLeavesMoreFree(t *testing.T) {
+	s := InitScheduler(t.Context())
+	gpu := ml.DeviceInfo{DeviceID: ml.DeviceID{Library: "CUDA", ID: "0"}, TotalMemory: 4 << 30, FreeMemory: 4 << 30}
+	scenario := newScenarioRequestWithContext(t, t.Context(), "model", format.GigaByte, nil, nil, 131072)
+	scenario.req.numCtxAuto, scenario.req.opts.NumCtx = true, minAutoContext
+	var reserved []uint64
+	s.newServerFn = func(_ ml.SystemInfo, gpus []ml.DeviceInfo, _ string, _ *gguf.Model, _, _ []string, _ api.Options, _ int, _ llm.LlamaServerConfig) (llm.LlamaServer, error) {
+		reserved = append(reserved, gpus[0].ReservedMemory>>30)
+		return scenario.srv, nil
+	}
+
+	for range 4 {
+		require.False(t, s.load(scenario.req, getSystemInfoFn(), []ml.DeviceInfo{gpu}, false))
+		<-scenario.req.successCh
+		for range 5 { // all the requests that were using it fail
+			s.expireRunnersForRuntimeOOM(scenario.req.model, errors.New("cudaMalloc failed: out of memory"))
+		}
+		clear(s.loaded)
+	}
+	// Twice as much for each failed runner. Leaving all of the GPU free didn't help
+	// either, so it starts over.
+	require.Equal(t, []uint64{0, 1, 3, 0}, reserved)
 }
 
 func TestSchedLlamaServerEvictsExistingOnPending(t *testing.T) {

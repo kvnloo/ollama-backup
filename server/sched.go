@@ -591,6 +591,7 @@ func (s *Scheduler) loadOn(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.
 	var fitContext, canSpread bool
 	var minNumCtx int
 	var partialGPU bool
+	var leaveMore uint64
 
 	if llama == nil {
 		var err error
@@ -631,8 +632,14 @@ func (s *Scheduler) loadOn(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.
 			if fitContext {
 				leaveFree := s.leaveFree[schedulerModelKey(req.model)]
 				config.ReservedMemory += leaveFree
+				total := systemInfo.TotalMemory
 				for i := range loadGpus {
 					loadGpus[i].ReservedMemory += leaveFree
+					total = min(total, loadGpus[i].TotalMemory)
+				}
+				// Twice as much, counting the 1 GB it leaves anyway.
+				if leaveMore = 2*leaveFree + format.GibiByte; leaveMore > total {
+					leaveMore = 0
 				}
 			}
 			llama, err = s.newServerFn(systemInfo, loadGpus, req.model.ModelPath, f, req.model.AdapterPaths, req.model.ProjectorPaths, launchOpts, numParallel, config)
@@ -721,11 +728,7 @@ func (s *Scheduler) loadOn(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.
 				req.loadGPUs = nil
 				return true
 			}
-			total := systemInfo.TotalMemory
-			for _, gpu := range loadGpus {
-				total = min(total, gpu.TotalMemory)
-			}
-			if fitContext && s.leaveMoreFree(req.model, total) {
+			if fitContext && s.leaveMoreFree(req.model, leaveMore) {
 				return true
 			}
 			if !req.model.IsMLX() {
@@ -781,6 +784,7 @@ iGPUScan:
 		numCtxAuto:      req.numCtxAuto,
 		minNumCtx:       minNumCtx,
 		partialGPU:      partialGPU,
+		leaveMore:       leaveMore,
 		numBatchAuto:    req.numBatchAuto,
 		useMMapAuto:     req.useMMapAuto,
 		contextShift:    req.model.ModelPath != "" && launchContextShift(req.shift, req.model),
@@ -844,20 +848,19 @@ const (
 	minAutoContextTools = 16384
 )
 
-// leaveMoreFree has fit leave twice as much memory free, until Ollama restarts, for
-// a model that ran out of it with nothing left to unload. Fit also measures again
-// what is free. It returns false once there is no more to leave.
-func (s *Scheduler) leaveMoreFree(m *Model, total uint64) bool {
+// leaveMoreFree has fit leave more memory free, until Ollama restarts, for a model
+// that ran out of it with nothing left to unload. Fit also measures again what is free.
+// If there is no more to leave, that didn't help. Then it starts over with 0, and
+// returns false.
+func (s *Scheduler) leaveMoreFree(m *Model, leaveFree uint64) bool {
 	s.loadedMu.Lock()
 	defer s.loadedMu.Unlock()
 	key := schedulerModelKey(m)
-	leaveFree := 2*s.leaveFree[key] + format.GibiByte // on top of the 1 GB it leaves anyway
-	if leaveFree > total {
-		return false
+	if s.leaveFree[key] != leaveFree { // already set if several requests failed at once
+		slog.Warn("model ran out of memory, changing how much to leave free", "model", m.ShortName, "leave_free", format.HumanBytes2(leaveFree+format.GibiByte))
+		s.leaveFree[key] = leaveFree
 	}
-	slog.Warn("model ran out of memory, leaving more of it free", "model", m.ShortName, "free", format.HumanBytes2(leaveFree+format.GibiByte))
-	s.leaveFree[key] = leaveFree
-	return true
+	return leaveFree > 0
 }
 
 func explicitPartialGPUOffload(opts api.Options, f *gguf.Model) bool {
@@ -1320,8 +1323,9 @@ type runnerRef struct {
 	modelKey     string
 	numParallel  int
 	numCtxAuto   bool
-	minNumCtx    int  // least context it was loaded for, 0 if that wasn't automatic
-	partialGPU   bool // num_gpu kept part of it off the GPU, so it got that minimum
+	minNumCtx    int    // least context it was loaded for, 0 if that wasn't automatic
+	partialGPU   bool   // num_gpu kept part of it off the GPU, so it got that minimum
+	leaveMore    uint64 // memory to leave free next time if it runs out, 0 if there's no more
 	numBatchAuto bool
 	useMMapAuto  bool
 	contextShift bool
@@ -1591,7 +1595,7 @@ func (s *Scheduler) expireRunnersForRuntimeOOM(model *Model, err error) {
 		return
 	}
 	if alone && runners[0].minNumCtx > 0 {
-		s.leaveMoreFree(model, math.MaxUint64)
+		s.leaveMoreFree(model, runners[0].leaveMore)
 	}
 
 	slog.Warn("runtime OOM detected; expiring loaded models to clear memory before next request", "model", schedulerModelKey(model), "error", err)

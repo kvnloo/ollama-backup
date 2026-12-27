@@ -69,8 +69,9 @@ one was loaded, it leaves twice as much memory free next time. The user sees:
 Error: 500 Internal Server Error: llama-server completion error: out of memory: Compute error.
 ```
 
-A model keeps leaving that much free until Ollama restarts. If the user set the
-context length, it never changes.
+A model keeps leaving that much free until Ollama restarts, or starts over if even
+leaving all of it free doesn't help. If the user set the context length, it never
+changes.
 
 ## MLX
 
