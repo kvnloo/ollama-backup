@@ -6,7 +6,7 @@ Context length is the maximum number of tokens that the model has access to in m
 
 By default, Ollama loads a model with the largest context that fits in GPU memory, or in half the RAM without a GPU, up to the model's maximum. If the full context doesn't fit while other models are loaded, Ollama unloads them first. If a model still runs out of memory, for example because another app is using the GPU, Ollama loads it again with a smaller context. `ollama ps` shows the context in use.
 
-Tasks which require large context like web search, agents, and coding tools should be set to at least 64000 tokens.
+Web search, agents and coding tools work best with at least 64k tokens. If `ollama ps` shows less, a smaller model leaves more memory for the context.
 
 ## Setting context length
 
@@ -22,7 +22,7 @@ Change the slider in the Ollama app under settings to your desired context lengt
 ### CLI
 If editing the context length for Ollama is not possible, the context length can also be updated when serving Ollama.  
 ```
-OLLAMA_CONTEXT_LENGTH=64000 ollama serve
+OLLAMA_CONTEXT_LENGTH=32768 ollama serve
 ```
 
 ### Check allocated context length and model offloading
