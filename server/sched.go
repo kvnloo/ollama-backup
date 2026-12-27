@@ -80,8 +80,8 @@ type Scheduler struct {
 	activeLoading llm.LlamaServer
 	loaded        map[string]*runnerRef
 
-	// leaveFree is how much more memory fit leaves free for models that ran out
-	// of it with nothing left to unload.
+	// leaveFree is how much more memory fit leaves free on the next load of models
+	// that ran out of it with nothing left to unload.
 	leaveFree map[string]uint64
 
 	loadFn          func(req *LlmRequest, systemInfo ml.SystemInfo, gpus []ml.DeviceInfo, requireFull bool) bool
@@ -809,6 +809,7 @@ iGPUScan:
 	s.loadedMu.Lock()
 	s.activeLoading = nil
 	s.loaded[runner.modelKey] = runner
+	delete(s.leaveFree, runner.modelKey) // later loads start from scratch
 	slog.Info("loaded runners", "count", len(s.loaded))
 	s.loadedMu.Unlock()
 
@@ -849,10 +850,9 @@ const (
 	minAutoContextTools = 16384
 )
 
-// leaveMoreFree has fit leave more memory free, until Ollama restarts, for a model
-// that ran out of it with nothing left to unload. Fit also measures again what is free.
-// If there is no more to leave, that didn't help. Then it starts over with 0, and
-// returns false.
+// leaveMoreFree has fit leave more memory free on the next load of a model that ran
+// out of it with nothing left to unload. Fit also measures again what is free. If there
+// is no more to leave, that didn't help. Then it starts over with 0, and returns false.
 func (s *Scheduler) leaveMoreFree(m *Model, leaveFree uint64) bool {
 	s.loadedMu.Lock()
 	defer s.loadedMu.Unlock()

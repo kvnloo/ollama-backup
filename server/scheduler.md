@@ -63,15 +63,14 @@ Error: 500 Internal Server Error: not enough memory to load gemma4:12b with a co
 ```
 
 **While answering,** the request fails and the loaded models are unloaded. If only
-one was loaded, it leaves twice as much memory free next time. The user sees:
+one was loaded, its next load leaves twice as much memory free. The user sees:
 
 ```
 Error: 500 Internal Server Error: llama-server completion error: out of memory: Compute error.
 ```
 
-A model keeps leaving that much free until Ollama restarts, or starts over if even
-leaving all of it free doesn't help. If the user set the context length, it never
-changes.
+All other loads start from scratch, for example after the model was idle. If the user
+set the context length, it never changes.
 
 ## MLX
 

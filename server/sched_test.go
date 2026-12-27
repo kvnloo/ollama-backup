@@ -1995,6 +1995,9 @@ func TestSchedFirstLoadOOMFitsAgain(t *testing.T) {
 	case runner := <-scenario.req.successCh:
 		require.Equal(t, 58368, runner.Options.NumCtx)
 		require.Equal(t, []uint64{0, 1 << 30, 3 << 30}, reserved)
+		s.loadedMu.Lock()
+		defer s.loadedMu.Unlock()
+		require.Empty(t, s.leaveFree, "the next load starts from scratch")
 	case err := <-scenario.req.errCh:
 		t.Fatalf("expected retry success, got error %v", err)
 	case <-ctx.Done():
@@ -2251,17 +2254,19 @@ func TestSchedRuntimeOOMLeavesMoreFree(t *testing.T) {
 		return scenario.srv, nil
 	}
 
-	for range 4 {
+	for _, runsOut := range []bool{true, true, true, true, false, false} {
 		require.False(t, s.load(scenario.req, getSystemInfoFn(), []ml.DeviceInfo{gpu}, false))
 		<-scenario.req.successCh
 		for range 5 { // all the requests that were using it fail
-			s.expireRunnersForRuntimeOOM(scenario.req.model, errors.New("cudaMalloc failed: out of memory"))
+			if runsOut {
+				s.expireRunnersForRuntimeOOM(scenario.req.model, errors.New("cudaMalloc failed: out of memory"))
+			}
 		}
 		clear(s.loaded)
 	}
-	// Twice as much for each failed runner. Leaving all of the GPU free didn't help
-	// either, so it starts over.
-	require.Equal(t, []uint64{0, 1, 3, 0}, reserved)
+	// Twice as much after each failure. It starts from scratch once leaving all of the
+	// GPU free didn't help either, and after it was unloaded without running out.
+	require.Equal(t, []uint64{0, 1, 3, 0, 1, 0}, reserved)
 }
 
 func TestSchedLlamaServerEvictsExistingOnPending(t *testing.T) {
