@@ -102,6 +102,34 @@ func TestModelOptionsNumCtxPriority(t *testing.T) {
 	}
 }
 
+func TestNumCtxIsAutomaticUnlessSet(t *testing.T) {
+	set := map[string]any{"num_ctx": float64(8192)}
+	null := map[string]any{"num_ctx": nil} // some clients send this for options that aren't set
+	zero := map[string]any{"num_ctx": float64(0)}
+	for _, tt := range []struct {
+		name           string
+		model, request map[string]any
+		wantAuto       bool
+		want           int
+	}{
+		{"not set", nil, nil, true, minAutoContext},
+		{"null", nil, null, true, minAutoContext},
+		{"zero", nil, zero, true, minAutoContext},
+		{"null in the model", null, nil, true, minAutoContext},
+		{"set", nil, set, false, 8192},
+		{"set in the model", set, null, false, 8192},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			s := &Server{sched: InitScheduler(t.Context())}
+			go s.scheduleRunnerForModel(t.Context(), &Model{ModelPath: "model.gguf", Options: tt.model}, nil, tt.request, nil, nil)
+			req := <-s.sched.pendingReqCh
+			if req.numCtxAuto != tt.wantAuto || req.opts.NumCtx != tt.want {
+				t.Fatalf("automatic = %v with %d tokens, want %v with %d", req.numCtxAuto, req.opts.NumCtx, tt.wantAuto, tt.want)
+			}
+		})
+	}
+}
+
 func TestModelOptionsGenerationDefaultsPriority(t *testing.T) {
 	m := &Model{
 		GenerationDefaults: model.GenerationDefaults{
@@ -276,6 +304,12 @@ func TestUsesAutomaticNumBatch(t *testing.T) {
 			name:        "request num_batch is explicit",
 			requestOpts: map[string]any{"num_batch": float64(2048)},
 			want:        false,
+		},
+		{
+			name:        "null is not set",
+			modelOpts:   map[string]any{"num_batch": nil},
+			requestOpts: map[string]any{"num_batch": nil},
+			want:        true,
 		},
 	}
 

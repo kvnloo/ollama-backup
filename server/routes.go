@@ -181,9 +181,9 @@ func shouldApplyEmbeddingBatchDefault(m *Model, requestOpts map[string]any) bool
 	return m.ModelPath != "" && m.CheckCapabilities(model.CapabilityEmbedding) == nil
 }
 
+// hasOption reports whether an option is set. Some clients send null when it isn't.
 func hasOption(opts map[string]any, name string) bool {
-	_, ok := opts[name]
-	return ok
+	return opts[name] != nil
 }
 
 // deprecatedOptions may still be set per request, and reach the runner, but
@@ -198,28 +198,8 @@ func warnDeprecatedOptions(opts map[string]any) {
 	}
 }
 
-func usesAutomaticNumCtx(model *Model, requestOpts map[string]any) bool {
-	if _, ok := requestOpts["num_ctx"]; ok {
-		return false
-	}
-	if model != nil {
-		if _, ok := model.Options["num_ctx"]; ok {
-			return false
-		}
-	}
-	return envconfig.ContextLength() == 0
-}
-
 func usesAutomaticNumBatch(model *Model, requestOpts map[string]any) bool {
-	if _, ok := requestOpts["num_batch"]; ok {
-		return false
-	}
-	if model != nil {
-		if _, ok := model.Options["num_batch"]; ok {
-			return false
-		}
-	}
-	return true
+	return !hasOption(requestOpts, "num_batch") && (model == nil || !hasOption(model.Options, "num_batch"))
 }
 
 func normalizeRunner(runner string) (string, error) {
@@ -274,13 +254,13 @@ func (s *Server) scheduleRunnerForModel(ctx context.Context, m *Model, caps []mo
 		return nil, nil, nil, fmt.Errorf("%s %w", m.Name, err)
 	}
 
-	numCtxAuto := usesAutomaticNumCtx(m, requestOpts)
 	embeddingBatchDefault := shouldApplyEmbeddingBatchDefault(m, requestOpts)
 	numBatchAuto := usesAutomaticNumBatch(m, requestOpts) && !embeddingBatchDefault
 	opts, err := s.modelOptionsWithEmbeddingBatchDefault(m, requestOpts, embeddingBatchDefault)
 	if err != nil {
 		return nil, nil, nil, err
 	}
+	numCtxAuto := opts.NumCtx <= 0 // not set by the request, the model or OLLAMA_CONTEXT_LENGTH
 
 	req := metrics.FromContext(ctx)
 	ready := req.Wait()
@@ -1902,7 +1882,7 @@ func (s *Server) ShowHandler(c *gin.Context) {
 // An automatic context may be reduced when the model is loaded. Its target,
 // or an allocation made for a different request, is not a usable fixed limit.
 func (s *Server) localServingContextLength(m *Model, requestOpts map[string]any) int {
-	if m == nil || m.Config.RemoteHost != "" || m.Config.ModelFormat != "gguf" || usesAutomaticNumCtx(m, requestOpts) {
+	if m == nil || m.Config.RemoteHost != "" || m.Config.ModelFormat != "gguf" {
 		return 0
 	}
 	opts, err := s.modelOptions(m, requestOpts)
