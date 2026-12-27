@@ -39,8 +39,14 @@ func TestAttentionScratch(t *testing.T) {
 		const heads = 8
 		a := attentionShape{heads: heads, kvHeads: 2, keyDim: 256, valueDim: 256, dtype: mlx.DTypeFloat16}
 		// At most a few copies of a score for each pair of tokens.
-		if got, most := a.scratchPerToken(), int64(heads*prefillChunkSize()*4*4); got > most {
-			t.Fatalf("needs %d bytes per token, want at most %d", got, most)
+		want := a.scratchPerToken()
+		if most := int64(heads * prefillChunkSize() * 4 * 4); want > most {
+			t.Fatalf("needs %d bytes per token, want at most %d", want, most)
+		}
+		for range 20 {
+			if got := a.scratchPerToken(); got != want {
+				t.Fatalf("needs %d bytes per token, but %d the first time", got, want)
+			}
 		}
 		if after := mlx.ActiveMemory(); after > before {
 			t.Fatalf("kept %d bytes", after-before)

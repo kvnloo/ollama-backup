@@ -49,6 +49,7 @@ func (a attentionShape) scratchPerToken() (perToken int64) {
 			k := mlx.Zeros(a.dtype, 1, a.kvHeads, context, a.keyDim)
 			v := mlx.Zeros(a.dtype, 1, a.kvHeads, context, a.valueDim)
 			mlx.Eval(q, k, v)
+			mlx.DefaultStream().Synchronize() // the last measurement can still hold memory
 			before := mlx.ActiveMemory()
 			bytes = mlx.MeasurePeakMemory(func() {
 				mlx.Eval(mlx.FastScaledDotProductAttention(q, k, v, 1, mlx.FastSDPANoWindow, "causal", nil))
